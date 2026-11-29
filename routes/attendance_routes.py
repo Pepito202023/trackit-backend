@@ -4,7 +4,7 @@ Handles check-in, check-out, and attendance record retrieval.
 Accepts both multipart/form-data (with face photo) and JSON.
 """
 
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, g
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from datetime import datetime, timedelta, timezone
 from services.firebase_service import FirebaseService
@@ -39,6 +39,20 @@ def _get_service() -> FirebaseService:
     if _firebase_service is None:
         _firebase_service = FirebaseService()
     return _firebase_service
+
+
+def _get_current_user(svc: FirebaseService, user_id: str):
+    """Fetch the current user's document, cached on Flask's g for the
+    lifetime of the request (Fix 6 — avoids repeated get_user reads)."""
+    if not getattr(g, '_current_user_loaded', False):
+        g._current_user = svc.get_user(user_id)
+        g._current_user_id = user_id
+        g._current_user_loaded = True
+    elif getattr(g, '_current_user_id', None) != user_id:
+        # Different user id in the same request — refetch
+        g._current_user = svc.get_user(user_id)
+        g._current_user_id = user_id
+    return g._current_user
 
 
 def _hhmm(value, default_minutes: int) -> int:
@@ -328,9 +342,15 @@ def get_all_attendance_records():
             end_date=end_date,
         )
 
+    # Build a single user lookup map so each student doc is read at most once
+    user_map = {}
     enriched_records = []
     for record in records:
-        student = svc.get_user(record.get('userId'))
+        student = user_map.get(record.get('userId'))
+        if student is None and record.get('userId'):
+            student = svc.get_user(record.get('userId'))
+            if student:
+                user_map[record.get('userId')] = student
         if student:
             record['studentName'] = student.get('name', 'Unknown')
             record['idNumber'] = student.get('idNumber', '')
@@ -367,7 +387,7 @@ def get_all_attendance_records():
                     rec['status'] = 'incomplete'
                     continue
                 # Resolve per-student override
-                stu = svc.get_user(rec.get('userId'))
+                stu = user_map.get(rec.get('userId'))
                 morning_ci_str = (stu.get('ojtMorningCheckinTime') if stu else None) or global_morning_ci
                 morning_co_str = (stu.get('ojtMorningCheckoutTime') if stu else None) or global_morning_co
                 afternoon_ci_str = (stu.get('ojtAfternoonCheckinTime') if stu else None) or global_afternoon_ci
@@ -430,7 +450,7 @@ def record_checkin():
           f"storage_url={bool(face_photo_url_override)} saved_url={bool(face_photo_url)}")
 
     # ── Server-side face re-verification ─────────────────────────────────────
-    user_profile = svc.get_user(current_user_id)
+    user_profile = _get_current_user(svc, current_user_id)
     has_registered_face = bool(
         (user_profile or {}).get('facePhotoUrl') or
         (user_profile or {}).get('faceDescriptor') or
@@ -482,7 +502,7 @@ def record_checkin():
     # ── Load two-session schedule ─────────────────────────────────────────────
     try:
         settings = svc.get_settings()
-        student = svc.get_user(current_user_id)
+        student = _get_current_user(svc, current_user_id)
         def _t(hhmm):
             h, m = map(int, hhmm.split(':'))
             return h * 60 + m
@@ -499,25 +519,28 @@ def record_checkin():
         late_thresh_min = int(late_thresh_min)
 
         now_total = now_ph.hour * 60 + now_ph.minute
-        t_morning_ci  = _t(morning_checkin_str)
-        t_morning_co  = _t(morning_checkout_str)
+        t_morning_ci    = _t(morning_checkin_str)
+        t_morning_co    = _t(morning_checkout_str)
         t_afternoon_ci  = _t(afternoon_checkin_str)
         t_afternoon_co  = _t(afternoon_checkout_str)
-        t_evening_cutoff = 18 * 60  # 18:00
 
-        # Determine session
-        if t_morning_co <= now_total < t_afternoon_ci:
-            # Lunch break
-            return jsonify({'error': 'Attendance not allowed during lunch break (12:00–1:00 PM)'}), 400
-        elif t_morning_ci <= now_total < t_morning_co:
+        # Determine session — no time restrictions; students can check in
+        # at any time including during lunch break and evening hours.
+        # Priority: morning window first, then afternoon, then proximity.
+        if t_morning_ci <= now_total < t_morning_co:
             session = 'morning'
             session_checkin_str = morning_checkin_str
-        elif t_afternoon_ci <= now_total <= t_evening_cutoff:
+        elif now_total >= t_afternoon_ci:
             session = 'afternoon'
             session_checkin_str = afternoon_checkin_str
+        elif now_total < t_morning_ci:
+            # Before morning session — still allow as morning check-in
+            session = 'morning'
+            session_checkin_str = morning_checkin_str
         else:
-            # Outside OJT hours
-            return jsonify({'error': 'No active OJT session right now'}), 400
+            # Lunch window (morning_co <= now < afternoon_ci) — allow as afternoon
+            session = 'afternoon'
+            session_checkin_str = afternoon_checkin_str
 
         # Determine late status
         if session in ('morning', 'afternoon'):
@@ -566,7 +589,7 @@ def record_checkin():
 
     try:
         settings = svc.get_settings()
-        student = svc.get_user(current_user_id)
+        student = _get_current_user(svc, current_user_id)
     except Exception:
         settings = {}
         student = None
@@ -742,7 +765,7 @@ def record_checkout():
     accuracy          = parsed.get('accuracy')
 
     # ── Server-side face re-verification ─────────────────────────────────────
-    user_profile = svc.get_user(current_user_id)
+    user_profile = _get_current_user(svc, current_user_id)
     has_registered_face = bool(
         (user_profile or {}).get('facePhotoUrl') or
         (user_profile or {}).get('faceDescriptor') or
@@ -784,22 +807,7 @@ def record_checkout():
 
     today = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime('%Y-%m-%d')
 
-    # ── Lunch block for checkout ──────────────────────────────────────────────
-    try:
-        _settings_co = svc.get_settings()
-        _student_co  = svc.get_user(current_user_id)
-        def _t2(hhmm):
-            h, m = map(int, hhmm.split(':'))
-            return h * 60 + m
-        _mco = _t2((_student_co.get('ojtMorningCheckoutTime')   if _student_co else None) or _settings_co.get('ojtMorningCheckoutTime',  '12:00'))
-        _aci = _t2((_student_co.get('ojtAfternoonCheckinTime')   if _student_co else None) or _settings_co.get('ojtAfternoonCheckinTime', '13:00'))
-        _now_ph_co   = datetime.now(timezone.utc) + timedelta(hours=8)
-        _now_total_co = _now_ph_co.hour * 60 + _now_ph_co.minute
-        if _mco <= _now_total_co < _aci:
-            return jsonify({'error': 'Attendance not allowed during lunch break (12:00–1:00 PM)'}), 400
-    except Exception:
-        pass  # if schedule load fails, do not block checkout
-    # ─────────────────────────────────────────────────────────────────────────
+    # (No lunch-break or evening time restrictions — students can check out at any time.)
     try:
         existing = svc.get_today_attendance(current_user_id, today)
     except Exception as e:
@@ -810,7 +818,7 @@ def record_checkout():
 
     try:
         settings = svc.get_settings()
-        student = svc.get_user(current_user_id)
+        student = _get_current_user(svc, current_user_id)
     except Exception:
         settings = {}
         student = None
@@ -942,6 +950,14 @@ def record_checkout():
         return jsonify({'error': f'Failed to update record: {str(e)}'}), 500
 
     if result.get('success'):
+        # Atomically increment the student's running completedHours so that
+        # /api/ojt/hours/summary stays O(students) instead of O(students×records)
+        # (Fix 5). Fire-and-forget; don't fail the response if this fails.
+        try:
+            if session_hours and session_hours > 0:
+                svc.increment_completed_hours(current_user_id, session_hours)
+        except Exception as _inc_err:
+            print(f"[CHECK-OUT] increment_completed_hours failed (non-fatal): {_inc_err}")
         return jsonify({
             'success': True,
             'record': result['record'],
@@ -973,7 +989,7 @@ def auto_checkout():
 
     try:
         settings = svc.get_settings()
-        student = svc.get_user(current_user_id)
+        student = _get_current_user(svc, current_user_id)
     except Exception:
         settings = {}
         student = None

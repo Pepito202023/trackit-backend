@@ -64,6 +64,10 @@ class FirebaseService:
     def __init__(self):
         """Initialize Firebase connection"""
         self.db = None
+        # Settings TTL cache (Fix 1)
+        self._settings_cache = None
+        self._settings_cache_ts = 0.0
+        self._SETTINGS_CACHE_TTL = 60  # seconds
         self._initialize_firebase()
     
     def _initialize_firebase(self):
@@ -918,6 +922,30 @@ class FirebaseService:
             print(f"Error updating user: {e}")
             return {'success': False, 'error': str(e)}
 
+    def increment_completed_hours(self, user_id: str, hours: float) -> bool:
+        """Atomically add ``hours`` to a student's completedHours field.
+
+        Uses firestore.Increment so concurrent checkouts cannot clobber each
+        other (Fix 5 — running totalHours maintained on the student doc).
+        """
+        try:
+            if self.db:
+                self.db.collection('users').document(user_id).update(
+                    {'completedHours': firestore.Increment(float(hours or 0.0))}
+                )
+            else:
+                user = self.users_db.get(user_id)
+                if user is None:
+                    return False
+                user['completedHours'] = float(
+                    user.get('completedHours') or 0.0
+                ) + float(hours or 0.0)
+                self._save_users_to_file()
+            return True
+        except Exception as e:
+            print(f"[increment_completed_hours] Failed for {user_id}: {e}")
+            return False
+
     def set_user_password(self, user_id: str, plaintext_password: str) -> bool:
         """Hash and store a new password for the user. Returns True on success."""
         try:
@@ -1680,6 +1708,16 @@ class FirebaseService:
                     query = query.where('employeeId', '==', employee_id)
                 if date:
                     query = query.where('date', '==', date)
+
+                # Push date range into the Firestore query when a userId
+                # filter is present (the userId+date composite index exists in
+                # firestore.indexes.json). Without a userId, keep the fetch
+                # unfiltered to avoid missing-index errors (Fix 4).
+                if user_id:
+                    if start_date:
+                        query = query.where('date', '>=', start_date)
+                    if end_date:
+                        query = query.where('date', '<=', end_date)
 
                 docs = list(query.get())
 
@@ -2937,14 +2975,30 @@ class FirebaseService:
         'defaultRegistrationRole': 'student',
     }
 
+    def clear_settings_cache(self):
+        """Invalidate the in-process settings cache."""
+        self._settings_cache = None
+        self._settings_cache_ts = 0.0
+
     def get_settings(self) -> Dict:
-        """Get settings, merging defaults for any missing keys"""
+        """Get settings, merging defaults for any missing keys.
+
+        Results are cached in-process for _SETTINGS_CACHE_TTL seconds to avoid
+        a Firestore read on every call (Fix 1 — TTL cache).
+        """
+        import time as _time
         try:
             if self.db:
+                now = _time.monotonic()
+                if (self._settings_cache is not None and
+                        now - self._settings_cache_ts < self._SETTINGS_CACHE_TTL):
+                    return self._settings_cache
                 settings_doc = self.db.collection('settings').document('general').get()
                 stored = settings_doc.to_dict() if settings_doc.exists else {}
                 # Merge defaults so OJT keys are always present
                 merged = {**self.DEFAULT_SETTINGS, **stored}
+                self._settings_cache = merged
+                self._settings_cache_ts = now
                 return merged
             else:
                 return {**self.DEFAULT_SETTINGS, **self.settings_db}
@@ -2964,6 +3018,8 @@ class FirebaseService:
                         doc_ref.set(settings, merge=True)
                     else:
                         raise
+                # Invalidate cache so the next read gets fresh data (Fix 1)
+                self.clear_settings_cache()
                 return {
                     'success': True,
                     'settings': settings

@@ -1710,16 +1710,30 @@ class FirebaseService:
                     query = query.where('date', '==', date)
 
                 # Push date range into the Firestore query when a userId
-                # filter is present (the userId+date composite index exists in
-                # firestore.indexes.json). Without a userId, keep the fetch
-                # unfiltered to avoid missing-index errors (Fix 4).
+                # filter is present — requires the userId(ASC)+date(ASC)
+                # composite index in firestore.indexes.json. Without a userId,
+                # keep the fetch unfiltered to avoid missing-index errors.
+                # If the index is not yet built, fall back to the full fetch
+                # and apply Python-side filters below (Fix 4).
+                ranged_query = query
                 if user_id:
                     if start_date:
-                        query = query.where('date', '>=', start_date)
+                        ranged_query = ranged_query.where('date', '>=', start_date)
                     if end_date:
-                        query = query.where('date', '<=', end_date)
+                        ranged_query = ranged_query.where('date', '<=', end_date)
 
-                docs = list(query.get())
+                try:
+                    docs = list(ranged_query.get())
+                except Exception as _range_err:
+                    # Fallback: index not yet deployed — fetch without date
+                    # filters and rely on the Python-side filter below.
+                    _err_str = str(_range_err).lower()
+                    _used_range = bool(user_id and (start_date or end_date))
+                    if _used_range and ('failedprecondition' in _err_str or 'index' in _err_str):
+                        print(f"[WARN] Firestore date-range index not ready, falling back to Python filter: {_range_err}")
+                        docs = list(query.get())
+                    else:
+                        raise
 
                 # Build a user lookup map in one batch to avoid N separate Firestore reads
                 user_ids = {d.to_dict().get('userId') for d in docs if d.to_dict().get('userId')}
@@ -1736,8 +1750,9 @@ class FirebaseService:
                     record_data['id'] = doc.id
                     self.hydrate_attendance_photos(record_data)
 
-                    # Apply start_date / end_date filter (Firestore range query needs an index;
-                    # filter in Python instead to avoid index requirement)
+                    # Apply start_date / end_date filter as a safety net.
+                    # Also the primary filter when the Firestore range index is
+                    # not yet deployed (fallback path above).
                     rec_date = record_data.get('date', '')
                     if start_date and rec_date < start_date:
                         continue

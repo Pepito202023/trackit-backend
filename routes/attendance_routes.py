@@ -472,7 +472,7 @@ def record_checkin():
                 )
                 print(f"[CHECK-IN RE-VERIFY] user={current_user_id} "
                       f"photo={photo_score:.3f} gray={gray_score:.3f}")
-                if photo_score < 0.30 or gray_score < 0.20:
+                if photo_score < 0.45 or gray_score < 0.30:
                     face_verified = False
                     return jsonify({
                         'error': 'Face verification failed. The submitted photo does not match your registered face.'
@@ -487,6 +487,30 @@ def record_checkin():
         (latitude == 0.0 and longitude == 0.0)
     ):
         return jsonify({'error': 'Valid non-zero GPS coordinates are required for check-in.'}), 400
+
+    # Company GPS proximity enforcement
+    student_for_gps = _get_current_user(svc, current_user_id)
+    company_id_for_gps = (student_for_gps or {}).get('companyId', '').strip()
+    if company_id_for_gps and latitude is not None and longitude is not None:
+        try:
+            company_for_gps = svc.get_company(company_id_for_gps)
+            company_lat = (company_for_gps or {}).get('latitude')
+            company_lng = (company_for_gps or {}).get('longitude')
+            if company_lat is not None and company_lng is not None:
+                from services.location_service import LocationService
+                allowed_radius = int((company_for_gps or {}).get('gpsRadius', 200))
+                within = LocationService.is_within_radius(
+                    float(latitude), float(longitude),
+                    float(company_lat), float(company_lng),
+                    allowed_radius
+                )
+                if not within:
+                    return jsonify({
+                        'error': f'Attendance denied. You are not within your assigned company\'s location. You must be within {allowed_radius}m of the registered worksite.'
+                    }), 403
+        except Exception as _gps_exc:
+            print(f'[GPS CHECK] non-fatal error: {_gps_exc}')
+
     if not face_verified:
         return jsonify({'error': 'Face verification required. Please retake your photo.'}), 400
     if not liveness_verified:
@@ -787,11 +811,26 @@ def record_checkout():
                 )
                 print(f"[CHECK-OUT RE-VERIFY] user={current_user_id} "
                       f"photo={photo_score:.3f} gray={gray_score:.3f}")
-                if photo_score < 0.30 or gray_score < 0.20:
+                if photo_score < 0.45 or gray_score < 0.30:
                     face_verified = False
                     return jsonify({
                         'error': 'Face verification failed. The submitted photo does not match your registered face.'
                     }), 403
+            else:
+                # No registered photo found — block checkout
+                return jsonify({
+                    'error': 'Cannot verify identity. No registered face photo found. Please register your face in Profile first.'
+                }), 403
+        else:
+            # No live photo submitted — block checkout
+            return jsonify({
+                'error': 'Face photo is required for check-out.'
+            }), 403
+    elif not face_photo_file and has_registered_face:
+        # Student has a registered face but submitted no photo — block
+        return jsonify({
+            'error': 'Face photo is required for check-out.'
+        }), 403
 
     # face_verified key must be present
     if not parsed.get('_faceVerifiedPresent', True):
@@ -802,6 +841,30 @@ def record_checkout():
         (latitude == 0.0 and longitude == 0.0)
     ):
         return jsonify({'error': 'Valid non-zero GPS coordinates are required for check-out.'}), 400
+
+    # Company GPS proximity enforcement
+    student_for_gps = _get_current_user(svc, current_user_id)
+    company_id_for_gps = (student_for_gps or {}).get('companyId', '').strip()
+    if company_id_for_gps and latitude is not None and longitude is not None:
+        try:
+            company_for_gps = svc.get_company(company_id_for_gps)
+            company_lat = (company_for_gps or {}).get('latitude')
+            company_lng = (company_for_gps or {}).get('longitude')
+            if company_lat is not None and company_lng is not None:
+                from services.location_service import LocationService
+                allowed_radius = int((company_for_gps or {}).get('gpsRadius', 200))
+                within = LocationService.is_within_radius(
+                    float(latitude), float(longitude),
+                    float(company_lat), float(company_lng),
+                    allowed_radius
+                )
+                if not within:
+                    return jsonify({
+                        'error': f'Attendance denied. You are not within your assigned company\'s location. You must be within {allowed_radius}m of the registered worksite.'
+                    }), 403
+        except Exception as _gps_exc:
+            print(f'[GPS CHECK] non-fatal error: {_gps_exc}')
+
     if not face_verified:
         return jsonify({'error': 'Face verification required. Please retake your photo.'}), 400
 

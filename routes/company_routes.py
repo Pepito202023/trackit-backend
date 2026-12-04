@@ -174,11 +174,14 @@ def create_company():
     adviser_id = data.get('adviserId', '').strip()
     required_skills = data.get('requiredSkills', [])
     intern_capacity = int(data.get('internCapacity', 0) or 0)
+    latitude = data.get('latitude')
+    longitude = data.get('longitude')
+    gps_radius = data.get('gpsRadius', 200)
 
     if not name:
         return jsonify({'error': 'Company name is required'}), 400
 
-    result = svc.create_company({
+    company_data = {
         'name': name,
         'address': address,
         'supervisor': supervisor,
@@ -195,7 +198,14 @@ def create_company():
         'internCapacity': intern_capacity,
         'totalSlots': intern_capacity,
         'availableSlots': intern_capacity,
-    })
+        'gpsRadius': int(gps_radius) if gps_radius is not None else 200,
+    }
+    if latitude is not None:
+        company_data['latitude'] = float(latitude)
+    if longitude is not None:
+        company_data['longitude'] = float(longitude)
+
+    result = svc.create_company(company_data)
 
     if result.get('success'):
         return jsonify(result['company']), 201
@@ -233,7 +243,8 @@ def update_company(company_id):
 
     allowed = {'name', 'address', 'supervisor', 'contact', 'contactPhone', 'status', 'description', 'logo',
                'document', 'documentName', 'documentType',
-               'internCapacity', 'totalSlots', 'availableSlots', 'adviser', 'adviserId', 'requiredSkills'}
+               'internCapacity', 'totalSlots', 'availableSlots', 'adviser', 'adviserId', 'requiredSkills',
+               'latitude', 'longitude', 'gpsRadius'}
     update_data = {k: v for k, v in data.items() if k in allowed}
 
     # Cast slot/capacity fields to int

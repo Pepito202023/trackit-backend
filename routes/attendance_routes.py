@@ -472,7 +472,7 @@ def record_checkin():
                 )
                 print(f"[CHECK-IN RE-VERIFY] user={current_user_id} "
                       f"photo={photo_score:.3f} gray={gray_score:.3f}")
-                if photo_score < 0.45 or gray_score < 0.30:
+                if photo_score < 0.30 or gray_score < 0.20:
                     face_verified = False
                     return jsonify({
                         'error': 'Face verification failed. The submitted photo does not match your registered face.'
@@ -811,26 +811,11 @@ def record_checkout():
                 )
                 print(f"[CHECK-OUT RE-VERIFY] user={current_user_id} "
                       f"photo={photo_score:.3f} gray={gray_score:.3f}")
-                if photo_score < 0.45 or gray_score < 0.30:
+                if photo_score < 0.30 or gray_score < 0.20:
                     face_verified = False
                     return jsonify({
                         'error': 'Face verification failed. The submitted photo does not match your registered face.'
                     }), 403
-            else:
-                # No registered photo found — block checkout
-                return jsonify({
-                    'error': 'Cannot verify identity. No registered face photo found. Please register your face in Profile first.'
-                }), 403
-        else:
-            # No live photo submitted — block checkout
-            return jsonify({
-                'error': 'Face photo is required for check-out.'
-            }), 403
-    elif not face_photo_file and has_registered_face:
-        # Student has a registered face but submitted no photo — block
-        return jsonify({
-            'error': 'Face photo is required for check-out.'
-        }), 403
 
     # face_verified key must be present
     if not parsed.get('_faceVerifiedPresent', True):

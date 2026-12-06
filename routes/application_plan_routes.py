@@ -436,7 +436,12 @@ def create_hte():
         'adviser': (data.get('adviser') or '').strip(),
         'adviserId': (data.get('adviserId') or '').strip(),
         'createdBy': current_user_id,
+        'gpsRadius': int(data.get('gpsRadius', 200)),
     }
+    if data.get('latitude') is not None:
+        hte['latitude'] = float(data['latitude'])
+    if data.get('longitude') is not None:
+        hte['longitude'] = float(data['longitude'])
 
     result = svc.create_hte_profile(hte)
     if not result.get('success'):
@@ -462,13 +467,19 @@ def update_hte(hte_id):
         'name', 'location', 'address', 'contactPerson', 'contactEmail',
         'contactPhone', 'description', 'fieldOfWork', 'requiredCourses',
         'requiredSkills', 'availableSlots', 'totalSlots', 'status',
-        'adviser', 'adviserId',
+        'adviser', 'adviserId', 'latitude', 'longitude', 'gpsRadius',
     }
     update = {k: v for k, v in data.items() if k in allowed}
     if 'availableSlots' in update:
         update['availableSlots'] = int(update['availableSlots'])
     if 'totalSlots' in update:
         update['totalSlots'] = int(update['totalSlots'])
+    if 'latitude' in update and update['latitude'] is not None:
+        update['latitude'] = float(update['latitude'])
+    if 'longitude' in update and update['longitude'] is not None:
+        update['longitude'] = float(update['longitude'])
+    if 'gpsRadius' in update and update['gpsRadius'] is not None:
+        update['gpsRadius'] = int(update['gpsRadius'])
 
     if not update:
         return jsonify({'error': 'No valid fields to update'}), 400
@@ -673,19 +684,44 @@ def upload_hte_excel():
         headers = []
         for cell in sheet[1]:
             headers.append(str(cell.value).strip() if cell.value else '')
-        
-        # Validate required columns
-        required_columns = ['Company Name', 'Location', 'Required Skills', 'Supervisor', 'Adviser']
-        missing_columns = [col for col in required_columns if col not in headers]
+
+        # ── Flexible column name mapping ──────────────────────────────────────
+        # Accept common variations so users don't need to rename their columns.
+        COLUMN_ALIASES = {
+            'Company Name': ['company name', 'company', 'name', 'hte name', 'hte', 'establishment'],
+            'Location':     ['location', 'address', 'city', 'place', 'area'],
+            'Required Skills': ['required skills', 'skills', 'skill', 'requirements', 'required skill'],
+            'Supervisor':   ['supervisor', 'supervisor name', 'supervisor/manager', 'manager', 'contact person', 'contact'],
+            'Adviser':      ['adviser', 'advisor', 'adviser name', 'advisor name', 'faculty adviser'],
+        }
+
+        def _find_col(canonical: str, hdrs: list):
+            """Return the matching header string or None."""
+            aliases = COLUMN_ALIASES.get(canonical, [canonical.lower()])
+            for h in hdrs:
+                if h.lower() in aliases:
+                    return h
+            return None
+
+        col_map = {}  # canonical → actual header string
+        missing_columns = []
+        for canonical in COLUMN_ALIASES:
+            match = _find_col(canonical, headers)
+            if match:
+                col_map[canonical] = match
+            else:
+                missing_columns.append(canonical)
+
         if missing_columns:
             return jsonify({
                 'error': f'Missing required columns: {", ".join(missing_columns)}',
-                'requiredColumns': required_columns,
+                'requiredColumns': list(COLUMN_ALIASES.keys()),
                 'foundColumns': headers,
+                'hint': 'Column names are flexible — e.g. "Company" works for "Company Name", "Address" for "Location".',
             }), 400
-        
-        # Map column names to indices
-        col_indices = {col: idx for idx, col in enumerate(headers)}
+
+        # Map canonical column names to indices via actual header
+        col_indices = {canonical: headers.index(col_map[canonical]) for canonical in col_map}
         
         # Parse rows
         created = []

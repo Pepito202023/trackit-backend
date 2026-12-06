@@ -3414,44 +3414,42 @@ class FirebaseService:
             return {'success': False, 'error': str(e)}
 
     def delete_company(self, company_id: str) -> Dict:
-        """Delete a company by ID"""
+        """Delete a company by ID from all collections it may appear in."""
         try:
             deleted = False
             if self.db:
-                # 1. Try exact ID match in companies collection
+                # 1. Try exact doc-ID match in companies collection
                 doc_ref = self.db.collection('companies').document(company_id)
                 if doc_ref.get().exists:
                     doc_ref.delete()
                     deleted = True
                     print(f"[delete_company] Deleted from companies: {company_id}")
 
-                # 2. Try exact ID match in hte_profiles collection
-                if not deleted:
-                    hte_ref = self.db.collection('hte_profiles').document(company_id)
-                    if hte_ref.get().exists:
-                        hte_ref.delete()
+                # 2. Try exact doc-ID match in hte_profiles collection
+                # (always checked — a company can exist in both collections)
+                hte_ref = self.db.collection('hte_profiles').document(company_id)
+                if hte_ref.get().exists:
+                    hte_ref.delete()
+                    deleted = True
+                    print(f"[delete_company] Deleted from hte_profiles: {company_id}")
+
+                # 3. Scan hte_profiles for docs whose inner 'id' field matches
+                # (always checked so stale copies are removed regardless of step 2)
+                for doc in self.db.collection('hte_profiles').get():
+                    d = doc.to_dict()
+                    if d.get('id') == company_id and doc.id != company_id:
+                        self.db.collection('hte_profiles').document(doc.id).delete()
                         deleted = True
-                        print(f"[delete_company] Deleted from hte_profiles: {company_id}")
+                        print(f"[delete_company] Deleted hte_profiles by inner id field: {doc.id}")
 
-                # 3. Scan hte_profiles — match by id field stored inside doc
-                if not deleted:
-                    for doc in self.db.collection('hte_profiles').get():
-                        d = doc.to_dict()
-                        if d.get('id') == company_id:
-                            self.db.collection('hte_profiles').document(doc.id).delete()
-                            deleted = True
-                            print(f"[delete_company] Deleted hte_profiles by inner id field: {doc.id}")
-                            break
-
-                # 4. Scan companies — match by id field stored inside doc
-                if not deleted:
-                    for doc in self.db.collection('companies').get():
-                        d = doc.to_dict()
-                        if d.get('id') == company_id:
-                            self.db.collection('companies').document(doc.id).delete()
-                            deleted = True
-                            print(f"[delete_company] Deleted companies by inner id field: {doc.id}")
-                            break
+                # 4. Scan companies for docs whose inner 'id' field matches
+                # (always checked so stale copies are removed regardless of step 1)
+                for doc in self.db.collection('companies').get():
+                    d = doc.to_dict()
+                    if d.get('id') == company_id and doc.id != company_id:
+                        self.db.collection('companies').document(doc.id).delete()
+                        deleted = True
+                        print(f"[delete_company] Deleted companies by inner id field: {doc.id}")
 
             if deleted:
                 return {'success': True}

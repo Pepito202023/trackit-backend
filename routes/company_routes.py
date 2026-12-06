@@ -284,6 +284,7 @@ def delete_company(company_id):
             result = svc.delete_company_by_name(name_hint)
 
     if result.get('success'):
+        _co_cache_clear()
         return jsonify({'message': 'Company deleted successfully'}), 200
     return jsonify({'error': result.get('error', 'Delete failed')}), 400
 

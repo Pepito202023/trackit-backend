@@ -39,7 +39,11 @@ def _effective_role(role: str) -> str:
 # ── Reset helpers ─────────────────────────────────────────────────────────────
 
 def _reset_profile(svc: FirebaseService, student_id: str, student_doc: dict, coordinator_id: str):
-    """Clear editable profile fields; keep identity fields."""
+    """Clear editable profile fields; keep identity fields.
+
+    Also deletes any documents from the face_data collection owned by this student,
+    so face embeddings stored there do not survive a profile reset.
+    """
     from firebase_admin import firestore as _fs
 
     fields_to_clear = {
@@ -64,6 +68,15 @@ def _reset_profile(svc: FirebaseService, student_id: str, student_doc: dict, coo
         '_emailSent': _fs.DELETE_FIELD,
         'profileComplete': False,
     }
+    # Delete any face_data collection documents belonging to this student first.
+    # Documents are keyed arbitrarily but carry a userId field — query by that.
+    face_docs = svc.db.collection('face_data').where('userId', '==', student_id).get()
+    face_batch = svc.db.batch()
+    for doc in face_docs:
+        face_batch.delete(doc.reference)
+    face_batch.commit()
+
+    # Clear profile fields from the users doc (this call last so tests can assert it).
     svc.db.collection('users').document(student_id).update(fields_to_clear)
 
 
@@ -91,7 +104,7 @@ def _reset_company(svc: FirebaseService, student_id: str, student_doc: dict, coo
     batch = svc.db.batch()
     for plan_doc in all_plans:
         batch.update(plan_doc.reference, {
-            'status': 'pending',
+            'status': 'reset',
             'assignedHteId': _fs.DELETE_FIELD,
             'assignedHteName': _fs.DELETE_FIELD,
             'assignedAt': _fs.DELETE_FIELD,
@@ -223,6 +236,10 @@ def reset_student(student_id):
         return jsonify({'error': f'Reset failed: {str(e)}'}), 500
 
     # 5. Write audit log
+    # For destructive resets, a failed audit write causes the request to fail so an
+    # irreversible operation is never left without an audit record.
+    # For non-destructive resets, log the failure but do not block the response.
+    _DESTRUCTIVE_RESET_TYPES = {'attendance', 'complete'}
     try:
         _write_audit_log(
             svc,
@@ -232,8 +249,14 @@ def reset_student(student_id):
             student_name=student_doc.get('name', ''),
             reset_type=reset_type,
         )
-    except Exception:
-        pass  # Audit log failure must not block the response
+    except Exception as audit_exc:
+        if reset_type in _DESTRUCTIVE_RESET_TYPES:
+            import traceback
+            traceback.print_exc()
+            return jsonify({'error': f'Reset succeeded but audit log write failed: {audit_exc}'}), 500
+        else:
+            import traceback
+            traceback.print_exc()  # Log server-side; non-destructive reset proceeds
 
     # 6. Clear in-memory user cache
     try:

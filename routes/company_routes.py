@@ -544,6 +544,13 @@ def assign_supervisor(company_id):
     if not supervisor_name:
         supervisor_name = supervisor.get('name', '')
 
+    # Clear supervisorId from the supervisor's previous company so the
+    # coordinator dashboard does not show a stale link after reassignment.
+    old_company_id = (supervisor.get('companyId') or '').strip()
+    if old_company_id and old_company_id != company_id:
+        svc.update_company(old_company_id, {'supervisorId': '', 'supervisor': ''})
+        print(f"[assign-supervisor] Cleared stale supervisorId from old company '{old_company_id}'")
+
     # Update company record
     company_update = {
         'supervisorId':   supervisor_id,

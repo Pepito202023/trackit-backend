@@ -3392,17 +3392,32 @@ class FirebaseService:
             return {'success': False, 'error': 'Failed to create company'}
 
     def update_company(self, company_id: str, update_data: Dict) -> Dict:
-        """Update company fields"""
+        """Update company fields.
+
+        Tries ``companies`` first; falls back to ``hte_profiles`` so that HTEs
+        uploaded from Excel (which live only in ``hte_profiles``) also receive
+        supervisor assignment writes.
+        """
         try:
             update_data['updatedAt'] = datetime.now().isoformat()
             if self.db:
                 doc_ref = self.db.collection('companies').document(company_id)
-                if not doc_ref.get().exists:
-                    return {'success': False, 'error': 'Company not found'}
-                doc_ref.update(update_data)
-                updated = doc_ref.get().to_dict()
-                updated['id'] = company_id
-                return {'success': True, 'company': updated}
+                if doc_ref.get().exists:
+                    doc_ref.update(update_data)
+                    updated = doc_ref.get().to_dict()
+                    updated['id'] = company_id
+                    return {'success': True, 'company': updated}
+
+                # Fall back to hte_profiles for HTEs not in companies collection
+                hte_ref = self.db.collection('hte_profiles').document(company_id)
+                if hte_ref.get().exists:
+                    print(f"[update_company] '{company_id}' not in companies — updating hte_profiles")
+                    hte_ref.update(update_data)
+                    updated = hte_ref.get().to_dict()
+                    updated['id'] = company_id
+                    return {'success': True, 'company': updated}
+
+                return {'success': False, 'error': 'Company not found'}
             if not hasattr(self, 'companies_db'):
                 return {'success': False, 'error': 'Company not found'}
             if company_id not in self.companies_db:

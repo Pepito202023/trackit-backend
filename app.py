@@ -31,6 +31,7 @@ from routes.company_routes import company_bp, set_firebase_service as set_compan
 from routes.evaluation_routes import evaluation_bp, set_firebase_service as set_evaluation_firebase
 from routes.rules_routes import rules_bp, set_firebase_service as set_rules_firebase
 from routes.application_plan_routes import application_plan_bp, set_firebase_service as set_application_plan_firebase
+from routes.reset_routes import reset_bp, set_firebase_service as set_reset_firebase
 from services.firebase_service import FirebaseService
 from services.absent_detector import AbsentDetectorService
 
@@ -70,6 +71,7 @@ set_company_firebase(firebase_service)
 set_evaluation_firebase(firebase_service)
 set_rules_firebase(firebase_service)
 set_application_plan_firebase(firebase_service)
+set_reset_firebase(firebase_service)
 
 # Register Blueprints
 app.register_blueprint(auth_bp, url_prefix='/api/auth')
@@ -85,6 +87,7 @@ app.register_blueprint(company_bp, url_prefix='/api/companies')
 app.register_blueprint(evaluation_bp, url_prefix='/api/evaluations')
 app.register_blueprint(rules_bp, url_prefix='/api/rules')
 app.register_blueprint(application_plan_bp, url_prefix='/api/application-plans')
+app.register_blueprint(reset_bp, url_prefix='/api/reset')
 
 # ── Absent detector service ───────────────────────────────────────────────────
 try:
@@ -289,23 +292,34 @@ def health_check():
 
 # ── Keep-alive: ping self every 10 minutes to prevent Render free-tier sleep ──
 def _start_keepalive():
-    """Ping /api/health every 5 minutes so Render stays awake."""
+    """Ping /api/health every 3 minutes to prevent Render free-tier sleep.
+    When running locally behind a Cloudflare tunnel this is a no-op
+    (localhost pings are essentially free).
+    """
     import threading, time, urllib.request, os as _os
     def _ping():
-        # Give the server 20s to fully start before first ping
+        # Give the server 20 s to fully start before first ping
         time.sleep(20)
-        # Use RENDER_EXTERNAL_URL if set, otherwise fall back to known URL
-        base = _os.environ.get('RENDER_EXTERNAL_URL', '').rstrip('/')
-        if not base:
-            base = 'https://trackit-backend-s6t6.onrender.com'
-        url = f"{base}/api/health"
         while True:
+            # Priority: explicit env var → tunnel_url.txt → Render fallback
+            base = _os.environ.get('RENDER_EXTERNAL_URL', '').rstrip('/')
+            if not base:
+                tunnel_file = _os.path.join(_os.path.dirname(__file__), 'tunnel_url.txt')
+                if _os.path.isfile(tunnel_file):
+                    try:
+                        with open(tunnel_file, encoding='utf-8') as _f:
+                            base = _f.read().strip().rstrip('/')
+                    except Exception:
+                        base = ''
+            if not base:
+                base = 'https://trackit-backend-s6t6.onrender.com'
+            url = f"{base}/api/health"
             try:
                 urllib.request.urlopen(url, timeout=10)
                 print(f"[keep-alive] pinged {url}")
             except Exception as e:
                 print(f"[keep-alive] ping failed: {e}")
-            time.sleep(3 * 60)  # ping every 3 minutes   # 5 minutes
+            time.sleep(3 * 60)
     t = threading.Thread(target=_ping, daemon=True)
     t.start()
 

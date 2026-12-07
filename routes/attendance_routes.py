@@ -8,6 +8,7 @@ from flask import Blueprint, request, jsonify, g
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from datetime import datetime, timedelta, timezone
 from services.firebase_service import FirebaseService
+from services.location_service import LocationService
 from routes.face_routes import _registered_image_bytes, _image_match_score, _parse_descriptor, _descriptor_distance
 import os
 import uuid
@@ -235,6 +236,68 @@ def _absolutize_attendance_record(record):
                 if log.get(key):
                     log[key] = _absolutize_photo_url(log[key])
     return record
+
+
+def _enforce_gps_radius(svc: FirebaseService, user_id: str, latitude, longitude):
+    """Check that the student's current coordinates are within their HTE GPS radius.
+
+    Returns None when the check passes (or cannot be evaluated), or a
+    (message, http_status) tuple when the student is outside the allowed radius.
+    When the student has no company assigned, or the company record has no
+    coordinates, the function returns None (allow — no data to enforce against).
+    """
+    if latitude is None or longitude is None:
+        return None  # coordinates missing — the caller already rejects this
+
+    try:
+        user = _get_current_user(svc, user_id)
+        if not user:
+            return None  # no profile — cannot enforce
+
+        company_id = (user.get('companyId') or '').strip()
+        if not company_id:
+            # Student not yet assigned to a company — cannot enforce
+            return None
+
+        company = svc.get_company(company_id)
+        if not company:
+            return None  # company record not found — cannot enforce
+
+        hte_lat = company.get('latitude')
+        hte_lng = company.get('longitude')
+        if hte_lat is None or hte_lng is None:
+            # Company has no geocoded coordinates (e.g. geocoding failed on save)
+            return None
+
+        try:
+            hte_lat = float(hte_lat)
+            hte_lng = float(hte_lng)
+        except (TypeError, ValueError):
+            return None
+
+        radius = company.get('gpsRadius')
+        try:
+            radius = float(radius) if radius is not None else 200.0
+        except (TypeError, ValueError):
+            radius = 200.0
+
+        within = LocationService.is_within_radius(
+            float(latitude), float(longitude),
+            hte_lat, hte_lng,
+            radius_meters=radius
+        )
+        if not within:
+            return (
+                f'You are outside the allowed GPS radius ({int(radius)} m) '
+                f'for your assigned HTE. Please move closer to your workplace.',
+                403
+            )
+    except Exception as e:
+        print(f"[GPS RADIUS] check failed (non-fatal): {e}")
+        # Fail open on unexpected errors — the client has already enforced the
+        # check; a backend error should not block legitimate attendance.
+
+    return None
 
 
 def _parse_request():
@@ -487,34 +550,16 @@ def record_checkin():
         (latitude == 0.0 and longitude == 0.0)
     ):
         return jsonify({'error': 'Valid non-zero GPS coordinates are required for check-in.'}), 400
-
-    # Company GPS proximity enforcement
-    student_for_gps = _get_current_user(svc, current_user_id)
-    company_id_for_gps = (student_for_gps or {}).get('companyId', '').strip()
-    if company_id_for_gps and latitude is not None and longitude is not None:
-        try:
-            company_for_gps = svc.get_company(company_id_for_gps)
-            company_lat = (company_for_gps or {}).get('latitude')
-            company_lng = (company_for_gps or {}).get('longitude')
-            if company_lat is not None and company_lng is not None:
-                from services.location_service import LocationService
-                allowed_radius = int((company_for_gps or {}).get('gpsRadius', 200))
-                within = LocationService.is_within_radius(
-                    float(latitude), float(longitude),
-                    float(company_lat), float(company_lng),
-                    allowed_radius
-                )
-                if not within:
-                    return jsonify({
-                        'error': f'Attendance denied. You are not within your assigned company\'s location. You must be within {allowed_radius}m of the registered worksite.'
-                    }), 403
-        except Exception as _gps_exc:
-            print(f'[GPS CHECK] non-fatal error: {_gps_exc}')
-
     if not face_verified:
         return jsonify({'error': 'Face verification required. Please retake your photo.'}), 400
     if not liveness_verified:
         return jsonify({'error': 'Liveness check required. Please blink during capture.'}), 400
+
+    # ── Server-side GPS radius enforcement ───────────────────────────────────
+    if not location_disabled:
+        radius_error = _enforce_gps_radius(svc, current_user_id, latitude, longitude)
+        if radius_error:
+            return jsonify({'error': radius_error[0]}), radius_error[1]
 
     # Use Philippine Time (UTC+8) for the date field so records are stored
     # under the local calendar date, not the UTC date.
@@ -826,32 +871,14 @@ def record_checkout():
         (latitude == 0.0 and longitude == 0.0)
     ):
         return jsonify({'error': 'Valid non-zero GPS coordinates are required for check-out.'}), 400
-
-    # Company GPS proximity enforcement
-    student_for_gps = _get_current_user(svc, current_user_id)
-    company_id_for_gps = (student_for_gps or {}).get('companyId', '').strip()
-    if company_id_for_gps and latitude is not None and longitude is not None:
-        try:
-            company_for_gps = svc.get_company(company_id_for_gps)
-            company_lat = (company_for_gps or {}).get('latitude')
-            company_lng = (company_for_gps or {}).get('longitude')
-            if company_lat is not None and company_lng is not None:
-                from services.location_service import LocationService
-                allowed_radius = int((company_for_gps or {}).get('gpsRadius', 200))
-                within = LocationService.is_within_radius(
-                    float(latitude), float(longitude),
-                    float(company_lat), float(company_lng),
-                    allowed_radius
-                )
-                if not within:
-                    return jsonify({
-                        'error': f'Attendance denied. You are not within your assigned company\'s location. You must be within {allowed_radius}m of the registered worksite.'
-                    }), 403
-        except Exception as _gps_exc:
-            print(f'[GPS CHECK] non-fatal error: {_gps_exc}')
-
     if not face_verified:
         return jsonify({'error': 'Face verification required. Please retake your photo.'}), 400
+
+    # ── Server-side GPS radius enforcement ───────────────────────────────────
+    if not location_disabled:
+        radius_error = _enforce_gps_radius(svc, current_user_id, latitude, longitude)
+        if radius_error:
+            return jsonify({'error': radius_error[0]}), radius_error[1]
 
     today = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime('%Y-%m-%d')
 

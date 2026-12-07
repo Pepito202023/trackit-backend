@@ -159,8 +159,8 @@ class TestResetHelpers(unittest.TestCase):
         from firebase_admin import firestore as _fs
         svc = self._make_svc()
         student_doc = {'id': 'stu1', 'role': 'student'}
-        # Simulate no assigned plans
-        svc.db.collection('application_plans').where.return_value.where.return_value.get.return_value = []
+        # Simulate no plans
+        svc.db.collection('application_plans').where.return_value.get.return_value = []
         _reset_company(svc, 'stu1', student_doc, 'coord1')
         update_calls = svc.db.collection('users').document('stu1').update.call_args_list
         self.assertTrue(len(update_calls) >= 1)
@@ -174,7 +174,7 @@ class TestResetHelpers(unittest.TestCase):
         """Company reset must never delete a document from hte_profiles or companies."""
         svc = self._make_svc()
         student_doc = {'id': 'stu1', 'role': 'student'}
-        svc.db.collection('application_plans').where.return_value.where.return_value.get.return_value = []
+        svc.db.collection('application_plans').where.return_value.get.return_value = []
         _reset_company(svc, 'stu1', student_doc, 'coord1')
         # Ensure neither 'hte_profiles' nor 'companies' collections were written
         all_collection_calls = [str(c) for c in svc.db.collection.call_args_list]
@@ -203,6 +203,9 @@ class TestResetHelpers(unittest.TestCase):
                 mock_coll = MagicMock()
                 if name == 'attendance':
                     mock_coll.where.return_value.get.return_value = [doc1, doc2]
+                if name == 'reset_archives':
+                    # add() returns (update_time, DocumentReference) — return a 2-tuple
+                    mock_coll.add.return_value = (MagicMock(), MagicMock())
                 collections[name] = mock_coll
             return collections[name]
 
@@ -219,6 +222,8 @@ class TestResetHelpers(unittest.TestCase):
         self.assertEqual(archive_payload['resetType'], 'attendance')
         self.assertEqual(archive_payload['studentId'], 'stu1')
         self.assertIn('archivedData', archive_payload)
+        self.assertEqual(archive_payload.get('archiveStatus'), 'started',
+                         "archiveStatus must be 'started' in the initial archive write")
 
     def test_attendance_reset_zeros_completed_hours(self):
         """Attendance reset must set completedHours to 0 on the user doc."""
@@ -232,6 +237,9 @@ class TestResetHelpers(unittest.TestCase):
                 mock_coll = MagicMock()
                 if name == 'attendance':
                     mock_coll.where.return_value.get.return_value = []
+                if name == 'reset_archives':
+                    # add() returns (update_time, DocumentReference) — return a 2-tuple
+                    mock_coll.add.return_value = (MagicMock(), MagicMock())
                 collections[name] = mock_coll
             return collections[name]
 
@@ -313,9 +321,17 @@ class TestResetEndpointAuditLog(unittest.TestCase):
 
     def test_audit_log_written_on_success(self):
         svc = _make_svc()
-        # Make update and add no-ops
-        svc.db.collection.return_value.document.return_value.update.return_value = None
-        svc.db.collection.return_value.add.return_value = (None, MagicMock())
+        # Track collection calls so we can inspect audit_logs.add
+        collections = {}
+        def collection_side_effect(name):
+            if name not in collections:
+                mock_coll = MagicMock()
+                # attendance returns empty list so _reset_attendance won't fail
+                if name == 'attendance':
+                    mock_coll.where.return_value.get.return_value = []
+                collections[name] = mock_coll
+            return collections[name]
+        svc.db.collection.side_effect = collection_side_effect
         set_firebase_service(svc)
         token = _token(self.app, 'coord1')
         resp = self.client.post(
@@ -326,8 +342,14 @@ class TestResetEndpointAuditLog(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         data = resp.get_json()
         self.assertTrue(data.get('success'))
-        # Confirm audit_logs.add was called somewhere
-        # (we just verify no error was raised and success was returned)
+        # Assert that audit_logs.add was actually called
+        audit_coll = collections.get('audit_logs')
+        self.assertIsNotNone(audit_coll, "audit_logs collection must be accessed")
+        self.assertTrue(
+            audit_coll.add.called,
+            "_write_audit_log must call audit_logs.add; a silently failing audit write "
+            "would leave this assertion failing while still returning HTTP 200."
+        )
 
 
 if __name__ == '__main__':

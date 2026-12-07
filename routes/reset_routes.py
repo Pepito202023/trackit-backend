@@ -69,7 +69,8 @@ def _reset_profile(svc: FirebaseService, student_id: str, student_doc: dict, coo
 
 def _reset_company(svc: FirebaseService, student_id: str, student_doc: dict, coordinator_id: str):
     """Clear HTE company, supervisor, and adviser links from the student's user doc.
-    Also un-assign any active application_plans for this student."""
+    Also un-assign all application_plans for this student regardless of their current status,
+    so a complete reset returns the student to a blank slate with no plan history assigned."""
     from firebase_admin import firestore as _fs
 
     company_fields = {
@@ -83,11 +84,12 @@ def _reset_company(svc: FirebaseService, student_id: str, student_doc: dict, coo
     }
     svc.db.collection('users').document(student_id).update(company_fields)
 
-    # Un-assign any application_plans with status 'assigned' for this student
+    # Un-assign ALL application_plans for this student (assigned, pending, rejected, draft)
+    # so the student's internship assignment and application status are fully reset.
     plans_ref = svc.db.collection('application_plans')
-    assigned_plans = plans_ref.where('studentId', '==', student_id).where('status', '==', 'assigned').get()
+    all_plans = plans_ref.where('studentId', '==', student_id).get()
     batch = svc.db.batch()
-    for plan_doc in assigned_plans:
+    for plan_doc in all_plans:
         batch.update(plan_doc.reference, {
             'status': 'pending',
             'assignedHteId': _fs.DELETE_FIELD,
@@ -99,29 +101,35 @@ def _reset_company(svc: FirebaseService, student_id: str, student_doc: dict, coo
 
 
 def _reset_attendance(svc: FirebaseService, student_id: str, student_doc: dict, coordinator_id: str):
-    """Archive all attendance records, delete them, and zero completedHours."""
+    """Archive all attendance records, delete them, and zero completedHours.
+
+    Uses a two-phase archiveStatus marker so a crash mid-delete is detectable:
+      archiveStatus='started'  — written before any delete batch begins
+      archiveStatus='complete' — written after all batches and the hours update succeed
+    Any archive document left in 'started' state indicates an incomplete operation.
+    """
     from firebase_admin import firestore as _fs
 
     # Fetch all attendance docs for this student
     attendance_ref = svc.db.collection('attendance')
-    att_docs = attendance_ref.where('userId', '==', student_id).get()
+    att_docs = list(attendance_ref.where('userId', '==', student_id).get())
     att_data = [{'id': doc.id, **doc.to_dict()} for doc in att_docs]
 
-    # Write archive document BEFORE deleting
+    # Write archive document with status='started' BEFORE any deletions
     now_iso = datetime.now(PH_TZ).isoformat()
-    svc.db.collection('reset_archives').add({
+    _update_time, archive_doc_ref = svc.db.collection('reset_archives').add({
         'coordinatorId': coordinator_id,
         'studentId': student_id,
         'resetType': 'attendance',
         'timestamp': now_iso,
         'archivedData': att_data,
+        'archiveStatus': 'started',
     })
 
     # Delete attendance docs in batches of 450
     chunk_size = 450
-    docs_list = list(att_docs)
-    for i in range(0, len(docs_list), chunk_size):
-        chunk = docs_list[i:i + chunk_size]
+    for i in range(0, len(att_docs), chunk_size):
+        chunk = att_docs[i:i + chunk_size]
         batch = svc.db.batch()
         for doc in chunk:
             batch.delete(doc.reference)
@@ -129,6 +137,9 @@ def _reset_attendance(svc: FirebaseService, student_id: str, student_doc: dict, 
 
     # Zero out accumulated hours
     svc.db.collection('users').document(student_id).update({'completedHours': 0})
+
+    # Mark archive as complete — any document left in 'started' signals an incomplete run
+    archive_doc_ref.update({'archiveStatus': 'complete'})
 
 
 def _reset_account(svc: FirebaseService, student_id: str, student_doc: dict, coordinator_id: str):

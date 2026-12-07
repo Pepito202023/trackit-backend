@@ -71,13 +71,32 @@ def _fetch_all_paginated(query, page_size=_PAGE_SIZE):
 
 def _split_into_chunks(records, max_bytes=_CHUNK_MAX_BYTES):
     """Split a list of plain-dict records into groups each below max_bytes when
-    JSON-serialised.  Returns a list of lists."""
+    JSON-serialised.  Returns a list of lists.
+
+    If a single record is larger than max_bytes it goes in its own chunk and a
+    warning is raised so the caller knows the chunk will exceed the limit.  The
+    alternative (silently dropping data) is worse; the caller can decide whether
+    to strip large binary fields before archiving.
+    """
     chunks = []
     current = []
     current_size = 0
     for record in records:
         serialised = len(json.dumps(record, default=str).encode('utf-8'))
-        # If a single record is larger than max_bytes, it goes in its own chunk
+        if serialised > max_bytes:
+            # Single record exceeds the limit — flush current chunk first, then
+            # place the oversized record in its own chunk and raise so the caller
+            # is aware that this chunk will exceed the Firestore 1 MB ceiling.
+            if current:
+                chunks.append(current)
+                current = []
+                current_size = 0
+            chunks.append([record])
+            raise RuntimeError(
+                f'A single attendance record ({serialised} bytes) exceeds the '
+                f'{max_bytes}-byte chunk limit. Remove large binary fields '
+                f'(e.g. faceDescriptor, base64 images) before archiving.'
+            )
         if current and current_size + serialised > max_bytes:
             chunks.append(current)
             current = [record]
@@ -159,7 +178,7 @@ def _backup_data_chunked(svc, coordinator_id, student_id, reset_type, records):
 
     # Step 4: mark complete
     meta_ref.update({'status': 'complete'})
-    return backup_id
+    return backup_id, total_chunks
 
 
 # ── Reset helpers ─────────────────────────────────────────────────────────────
@@ -258,7 +277,7 @@ def _reset_attendance(svc: FirebaseService, student_id: str, student_doc: dict, 
     att_data = [{'id': doc.id, **doc.to_dict()} for doc in att_docs]
 
     # Step 2: write chunked backup (raises on failure — caller must not delete)
-    backup_id = _backup_data_chunked(
+    backup_id, total_chunks = _backup_data_chunked(
         svc,
         coordinator_id=coordinator_id,
         student_id=student_id,
@@ -282,6 +301,7 @@ def _reset_attendance(svc: FirebaseService, student_id: str, student_doc: dict, 
         'backupId': backup_id,
         'archivedRecords': len(att_data),
         'deletedRecords': deleted_count,
+        'totalChunks': total_chunks,
     }
 
 
@@ -297,11 +317,16 @@ def _reset_account(svc: FirebaseService, student_id: str, student_doc: dict, coo
 
 
 def _reset_complete(svc: FirebaseService, student_id: str, student_doc: dict, coordinator_id: str):
-    """Perform all four resets in sequence: attendance, company, profile, account."""
-    _reset_attendance(svc, student_id, student_doc, coordinator_id)
+    """Perform all four resets in sequence: attendance, company, profile, account.
+
+    Returns the dict from _reset_attendance so the endpoint can surface backup
+    metadata (backupId, archivedRecords, totalChunks) for a complete reset.
+    """
+    attendance_result = _reset_attendance(svc, student_id, student_doc, coordinator_id)
     _reset_company(svc, student_id, student_doc, coordinator_id)
     _reset_profile(svc, student_id, student_doc, coordinator_id)
     _reset_account(svc, student_id, student_doc, coordinator_id)
+    return attendance_result
 
 
 def _write_audit_log(svc: FirebaseService, coordinator_id: str, coordinator_name: str,

@@ -412,5 +412,162 @@ class TestResetEndpointAuditLog(unittest.TestCase):
         )
 
 
+class TestRestoreEndpoint(unittest.TestCase):
+    """Tests for the POST /api/reset/restore/<backup_id> endpoint."""
+
+    def setUp(self):
+        self.app = _make_app()
+        self.client = self.app.test_client()
+
+    def _post_restore(self, backup_id, token):
+        return self.client.post(
+            f'/api/reset/restore/{backup_id}',
+            headers={'Authorization': f'Bearer {token}'},
+        )
+
+    def _make_restore_svc(self, backup_meta=None, chunks=None, exists=True):
+        """Build a service mock for the restore flow."""
+        svc = _make_svc()
+        collections = {}
+
+        # Build the meta snapshot
+        meta_snap = MagicMock()
+        meta_snap.exists = exists
+        if backup_meta is not None:
+            meta_snap.to_dict.return_value = backup_meta
+
+        # Build chunk snapshots
+        chunk_snaps = []
+        for chunk_data in (chunks or []):
+            snap = MagicMock()
+            snap.to_dict.return_value = chunk_data
+            chunk_snaps.append(snap)
+
+        meta_ref = MagicMock()
+        meta_ref.get.return_value = meta_snap
+
+        chunks_subcoll = MagicMock()
+        chunks_subcoll.get.return_value = chunk_snaps
+        meta_ref.collection.return_value = chunks_subcoll
+
+        archive_coll = MagicMock()
+        archive_coll.document.return_value = meta_ref
+
+        def collection_side_effect(name):
+            if name not in collections:
+                mock_coll = MagicMock()
+                if name == 'reset_archives':
+                    mock_coll = archive_coll
+                collections[name] = mock_coll
+            return collections[name]
+
+        svc.db.collection.side_effect = collection_side_effect
+        return svc, collections
+
+    def test_restore_missing_backup_returns_404(self):
+        """Restore with unknown backup_id must return 404."""
+        svc, _ = self._make_restore_svc(exists=False)
+        set_firebase_service(svc)
+        token = _token(self.app, 'coord1')
+        resp = self._post_restore('nonexistent', token)
+        self.assertEqual(resp.status_code, 404)
+        data = resp.get_json()
+        self.assertIn('not found', data.get('error', '').lower())
+
+    def test_restore_pending_backup_returns_400(self):
+        """Restore with status != 'complete' must return 400."""
+        meta = {
+            'status': 'pending',
+            'totalChunks': 1,
+            'studentId': 'stu1',
+        }
+        svc, _ = self._make_restore_svc(backup_meta=meta, chunks=[], exists=True)
+        set_firebase_service(svc)
+        token = _token(self.app, 'coord1')
+        resp = self._post_restore('backup123', token)
+        self.assertEqual(resp.status_code, 400)
+        data = resp.get_json()
+        self.assertIn('pending', data.get('error', ''))
+
+    def test_restore_chunk_count_mismatch_returns_400(self):
+        """Restore where actual chunk count != totalChunks must return 400."""
+        meta = {
+            'status': 'complete',
+            'totalChunks': 3,
+            'studentId': 'stu1',
+        }
+        # Provide only 2 chunks when metadata says 3
+        chunks = [
+            {'chunkIndex': 0, 'data': [{'id': 'a1', 'userId': 'stu1'}]},
+            {'chunkIndex': 1, 'data': [{'id': 'a2', 'userId': 'stu1'}]},
+        ]
+        svc, _ = self._make_restore_svc(backup_meta=meta, chunks=chunks, exists=True)
+        set_firebase_service(svc)
+        token = _token(self.app, 'coord1')
+        resp = self._post_restore('backup123', token)
+        self.assertEqual(resp.status_code, 400)
+        data = resp.get_json()
+        self.assertIn('incomplete', data.get('error', '').lower())
+
+    def test_restore_happy_path(self):
+        """Restore with a valid complete backup must return 200 and restoredRecords."""
+        meta = {
+            'status': 'complete',
+            'totalChunks': 2,
+            'studentId': 'stu1',
+        }
+        chunks = [
+            {'chunkIndex': 0, 'data': [
+                {'id': 'att1', 'userId': 'stu1', 'date': '2026-01-01'},
+                {'id': 'att2', 'userId': 'stu1', 'date': '2026-01-02'},
+            ]},
+            {'chunkIndex': 1, 'data': [
+                {'id': 'att3', 'userId': 'stu1', 'date': '2026-01-03'},
+            ]},
+        ]
+        svc, collections = self._make_restore_svc(backup_meta=meta, chunks=chunks, exists=True)
+
+        # Wire attendance collection for batch writes
+        att_ref_mock = MagicMock()
+        att_coll_mock = MagicMock()
+        att_coll_mock.document.return_value = att_ref_mock
+
+        def collection_side_effect(name):
+            if name == 'attendance':
+                return att_coll_mock
+            if name == 'reset_archives':
+                return svc.db.collection.side_effect.__self__ if False else \
+                    list(svc.db.collection.call_args_list  # just go through the mock
+                        if False else [None])[0] or MagicMock()
+            return MagicMock()
+
+        # Simpler: re-use the already-wired side_effect and add attendance
+        orig_side_effect = svc.db.collection.side_effect
+
+        def patched_side_effect(name):
+            if name == 'attendance':
+                return att_coll_mock
+            return orig_side_effect(name)
+
+        svc.db.collection.side_effect = patched_side_effect
+        set_firebase_service(svc)
+
+        token = _token(self.app, 'coord1')
+        resp = self._post_restore('backup123', token)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertTrue(data.get('success'))
+        self.assertEqual(data.get('restoredRecords'), 3)
+        self.assertEqual(data.get('studentId'), 'stu1')
+
+    def test_restore_non_coordinator_returns_403(self):
+        """Non-coordinator caller must be rejected with 403."""
+        svc = _make_svc(coordinator_role='student')
+        set_firebase_service(svc)
+        token = _token(self.app, 'coord1')
+        resp = self._post_restore('backup123', token)
+        self.assertEqual(resp.status_code, 403)
+
+
 if __name__ == '__main__':
     unittest.main()

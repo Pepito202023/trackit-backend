@@ -7,7 +7,7 @@ Tests:
 - 400 for invalid reset type
 - profile reset clears the correct fields
 - company reset clears company/supervisor/adviser fields (does not delete company doc)
-- attendance reset archives data, deletes attendance docs, zeros completedHours
+- attendance reset archives data (chunked), deletes attendance docs, zeros completedHours
 - account reset sets setup flags correctly
 - complete reset triggers all four sub-resets
 - audit_logs entry is written on every successful reset
@@ -67,6 +67,48 @@ def _make_svc(coordinator_id='coord1', student_id='stu1',
     svc.get_user.side_effect = get_user
     svc.db = MagicMock()
     return svc
+
+
+def _make_archive_mock():
+    """Return a fully wired mock for the reset_archives collection.
+
+    The chunked backup flow does:
+      reset_archives.add(metadata)          -> (update_time, meta_ref)
+      meta_ref.update({'backupId': ...})
+      meta_ref.collection('chunks')         -> chunks_subcoll
+      chunks_subcoll.document(str(i)).set(chunk_doc)
+      chunks_subcoll.get()                  -> [chunk_snap, ...]   (dynamic)
+      meta_ref.update({'status': 'complete'})
+
+    chunks_subcoll.get() dynamically returns as many snaps as have been
+    written via chunks_subcoll.document(...).set(...), so the verification
+    step in _backup_data_chunked always passes for any number of chunks.
+    """
+    archive_coll = MagicMock()
+    meta_ref = MagicMock()
+    meta_ref.id = 'backup123'
+
+    # Track written chunks so get() reflects what was set()
+    written_chunks = []
+
+    chunks_doc_mock = MagicMock()
+
+    def _doc_set(chunk_doc):
+        snap = MagicMock()
+        snap.to_dict.return_value = chunk_doc
+        written_chunks.append(snap)
+
+    chunks_doc_mock.set.side_effect = _doc_set
+
+    chunks_subcoll = MagicMock()
+    chunks_subcoll.document.return_value = chunks_doc_mock
+    chunks_subcoll.get.side_effect = lambda: list(written_chunks)
+
+    meta_ref.collection.return_value = chunks_subcoll
+
+    # add() returns (update_time, DocumentReference)
+    archive_coll.add.return_value = (MagicMock(), meta_ref)
+    return archive_coll, meta_ref, chunks_subcoll
 
 
 class TestResetAuth(unittest.TestCase):
@@ -137,6 +179,8 @@ class TestResetHelpers(unittest.TestCase):
         """Profile reset must call update with DELETE_FIELD for profile fields."""
         from firebase_admin import firestore as _fs
         svc = self._make_svc()
+        # face_data query returns empty list
+        svc.db.collection('face_data').where.return_value.limit.return_value.get.return_value = []
         student_doc = {'id': 'stu1', 'name': 'Student', 'role': 'student'}
         _reset_profile(svc, 'stu1', student_doc, 'coord1')
         svc.db.collection.assert_called_with('users')
@@ -159,8 +203,8 @@ class TestResetHelpers(unittest.TestCase):
         from firebase_admin import firestore as _fs
         svc = self._make_svc()
         student_doc = {'id': 'stu1', 'role': 'student'}
-        # Simulate no plans
-        svc.db.collection('application_plans').where.return_value.get.return_value = []
+        # Simulate no plans — pagination: first page returns empty
+        svc.db.collection('application_plans').where.return_value.limit.return_value.get.return_value = []
         _reset_company(svc, 'stu1', student_doc, 'coord1')
         update_calls = svc.db.collection('users').document('stu1').update.call_args_list
         self.assertTrue(len(update_calls) >= 1)
@@ -174,7 +218,7 @@ class TestResetHelpers(unittest.TestCase):
         """Company reset must never delete a document from hte_profiles or companies."""
         svc = self._make_svc()
         student_doc = {'id': 'stu1', 'role': 'student'}
-        svc.db.collection('application_plans').where.return_value.get.return_value = []
+        svc.db.collection('application_plans').where.return_value.limit.return_value.get.return_value = []
         _reset_company(svc, 'stu1', student_doc, 'coord1')
         # Ensure neither 'hte_profiles' nor 'companies' collections were written
         all_collection_calls = [str(c) for c in svc.db.collection.call_args_list]
@@ -183,12 +227,41 @@ class TestResetHelpers(unittest.TestCase):
             "company reset must not touch hte_profiles or companies collections",
         )
 
+    def _make_attendance_svc(self, att_docs=None):
+        """Build a service mock wired for the chunked backup attendance flow."""
+        svc = self._make_svc()
+        collections = {}
+
+        archive_coll, meta_ref, chunks_subcoll = _make_archive_mock()
+
+        def collection_side_effect(name):
+            if name not in collections:
+                mock_coll = MagicMock()
+                if name == 'attendance':
+                    docs = att_docs or []
+                    # Paginated: first page returns docs, second returns empty
+                    first_call = True
+                    def _limit_side(n, _first=[True]):
+                        lim = MagicMock()
+                        if _first[0]:
+                            _first[0] = False
+                            lim.get.return_value = docs
+                            lim.start_after.return_value.get.return_value = []
+                        else:
+                            lim.get.return_value = []
+                        return lim
+                    mock_coll.where.return_value.limit.side_effect = _limit_side
+                    mock_coll.where.return_value.limit.return_value.get.return_value = docs
+                if name == 'reset_archives':
+                    mock_coll = archive_coll
+                collections[name] = mock_coll
+            return collections[name]
+
+        svc.db.collection.side_effect = collection_side_effect
+        return svc, collections, archive_coll, meta_ref, chunks_subcoll
+
     def test_attendance_reset_archives_before_delete(self):
         """Attendance reset must write to reset_archives before deleting docs."""
-        svc = self._make_svc()
-        student_doc = {'id': 'stu1', 'role': 'student'}
-
-        # Simulate two attendance docs
         doc1 = MagicMock()
         doc1.id = 'att1'
         doc1.to_dict.return_value = {'userId': 'stu1', 'date': '2026-01-01', 'workHours': 8}
@@ -196,54 +269,41 @@ class TestResetHelpers(unittest.TestCase):
         doc2.id = 'att2'
         doc2.to_dict.return_value = {'userId': 'stu1', 'date': '2026-01-02', 'workHours': 7}
 
-        # Use a persistent dict of mock collections so the same mock is returned each call
-        collections = {}
-        def collection_side_effect(name):
-            if name not in collections:
-                mock_coll = MagicMock()
-                if name == 'attendance':
-                    mock_coll.where.return_value.get.return_value = [doc1, doc2]
-                if name == 'reset_archives':
-                    # add() returns (update_time, DocumentReference) — return a 2-tuple
-                    mock_coll.add.return_value = (MagicMock(), MagicMock())
-                collections[name] = mock_coll
-            return collections[name]
-
-        svc.db.collection.side_effect = collection_side_effect
+        svc, collections, archive_coll, meta_ref, chunks_subcoll = \
+            self._make_attendance_svc([doc1, doc2])
+        student_doc = {'id': 'stu1', 'role': 'student'}
 
         _reset_attendance(svc, 'stu1', student_doc, 'coord1')
 
-        # reset_archives.add must have been called
-        archive_coll = collections.get('reset_archives')
-        self.assertIsNotNone(archive_coll, "reset_archives collection must be accessed")
+        # reset_archives.add must have been called with metadata
         self.assertTrue(archive_coll.add.called,
                         "reset_archives.add must be called before deleting attendance")
         archive_payload = archive_coll.add.call_args[0][0]
         self.assertEqual(archive_payload['resetType'], 'attendance')
         self.assertEqual(archive_payload['studentId'], 'stu1')
-        self.assertIn('archivedData', archive_payload)
-        self.assertEqual(archive_payload.get('archiveStatus'), 'started',
-                         "archiveStatus must be 'started' in the initial archive write")
+        self.assertIn('totalChunks', archive_payload,
+                      "metadata must include totalChunks")
+        self.assertIn('originalDataSize', archive_payload,
+                      "metadata must include originalDataSize")
+        self.assertEqual(archive_payload.get('status'), 'pending',
+                         "initial metadata status must be 'pending'")
+
+        # Chunks subcollection must have been written
+        self.assertTrue(meta_ref.collection.called,
+                        "chunks subcollection must be accessed on meta_ref")
+
+        # meta_ref.update must have been called with status='complete'
+        update_calls = [str(c) for c in meta_ref.update.call_args_list]
+        self.assertTrue(
+            any('complete' in c for c in update_calls),
+            "metadata must be marked status='complete' after all chunks are written",
+        )
 
     def test_attendance_reset_zeros_completed_hours(self):
         """Attendance reset must set completedHours to 0 on the user doc."""
-        svc = self._make_svc()
+        svc, collections, archive_coll, meta_ref, chunks_subcoll = \
+            self._make_attendance_svc([])
         student_doc = {'id': 'stu1', 'role': 'student'}
-
-        # Use persistent mocks so we can inspect the same instance later
-        collections = {}
-        def collection_side_effect(name):
-            if name not in collections:
-                mock_coll = MagicMock()
-                if name == 'attendance':
-                    mock_coll.where.return_value.get.return_value = []
-                if name == 'reset_archives':
-                    # add() returns (update_time, DocumentReference) — return a 2-tuple
-                    mock_coll.add.return_value = (MagicMock(), MagicMock())
-                collections[name] = mock_coll
-            return collections[name]
-
-        svc.db.collection.side_effect = collection_side_effect
 
         _reset_attendance(svc, 'stu1', student_doc, 'coord1')
 
@@ -326,9 +386,9 @@ class TestResetEndpointAuditLog(unittest.TestCase):
         def collection_side_effect(name):
             if name not in collections:
                 mock_coll = MagicMock()
-                # attendance returns empty list so _reset_attendance won't fail
+                # attendance returns empty list (paginated: first page empty)
                 if name == 'attendance':
-                    mock_coll.where.return_value.get.return_value = []
+                    mock_coll.where.return_value.limit.return_value.get.return_value = []
                 collections[name] = mock_coll
             return collections[name]
         svc.db.collection.side_effect = collection_side_effect

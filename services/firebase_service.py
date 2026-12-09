@@ -4221,13 +4221,19 @@ class FirebaseService:
 
                 source = hte.get('_source', 'hte_profiles')
                 raw_slots = hte.get('availableSlots', None)
+                raw_total = hte.get('totalSlots', None)
                 try:
                     slots = int(raw_slots) if raw_slots is not None else 999
                 except (TypeError, ValueError):
                     slots = 999
-                # Skip HTEs that explicitly have no remaining slots
-                if source == 'hte_profiles' and raw_slots is not None and slots <= 0:
-                    print(f"[auto-match] Skipping '{hte.get('name')}' — no slots")
+                try:
+                    total = int(raw_total) if raw_total is not None else 999
+                except (TypeError, ValueError):
+                    total = 999
+                # Skip only when totalSlots is explicitly set AND fully occupied
+                # (availableSlots == 0 with totalSlots == 0 means unconfigured, not full)
+                if source == 'hte_profiles' and total > 0 and slots <= 0:
+                    print(f"[auto-match] Skipping '{hte.get('name')}' — no slots ({slots}/{total})")
                     continue
                 score  = 0
 
@@ -4362,21 +4368,18 @@ class FirebaseService:
             return [best] if best else []
 
     def auto_assign_plan(self, plan_id: str, plan: Dict, assigned_by: str = 'system') -> Dict:
-        """Match then assign, trying the next HTE if the top pick cannot be assigned."""
-        candidates = self.ranked_hte_matches(plan)
-        if not candidates:
+        """Match then assign. Only assigns if there is a meaningful skill/course match.
+        Does NOT fall through to unrelated HTEs when no match is found."""
+        best = self.auto_match_student_to_hte(plan)
+        if not best:
+            return {'success': False, 'error': 'No matching HTE found for your skills and course'}
+        hte_id = best.get('id')
+        if not hte_id:
             return {'success': False, 'error': 'No matching HTE found'}
-        last_error = 'No matching HTE found'
-        for hte in candidates:
-            hte_id = (hte or {}).get('id')
-            if not hte_id:
-                continue
-            result = self.assign_student_to_hte(plan_id, hte_id, assigned_by=assigned_by)
-            if result.get('success'):
-                return result
-            last_error = result.get('error', last_error)
-            print(f"[auto-match] Could not assign '{hte.get('name')}': {last_error}")
-        return {'success': False, 'error': last_error}
+        result = self.assign_student_to_hte(plan_id, hte_id, assigned_by=assigned_by)
+        if result.get('success'):
+            return result
+        return {'success': False, 'error': result.get('error', 'Could not assign to matched HTE')}
 
     def assign_student_to_hte(self, plan_id: str, hte_id: str, assigned_by: str = 'system') -> Dict:
         """

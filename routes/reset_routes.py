@@ -255,6 +255,10 @@ def _reset_company(svc: FirebaseService, student_id: str, student_doc: dict, coo
                 'assignedHteName': _fs.DELETE_FIELD,
                 'assignedAt': _fs.DELETE_FIELD,
                 'assignedBy': _fs.DELETE_FIELD,
+                'supervisorId': _fs.DELETE_FIELD,
+                'supervisorName': _fs.DELETE_FIELD,
+                'adviserId': _fs.DELETE_FIELD,
+                'adviserName': _fs.DELETE_FIELD,
             })
         batch.commit()
 

@@ -271,23 +271,28 @@ def create_user():
             except Exception:
                 pass
 
-        # Send account setup email (one-time password link — never plaintext).
-        # Accounts without an email cannot receive the link; for those we fall
-        # back to the legacy temp-password flow.
+        # Send account setup email in a background thread so the UI is not
+        # blocked waiting for SMTP (which can take up to 90 s to time out).
         email_sent = False
         email_error = None
         user_id = user.get('id', '')
         if email:
+            import threading
             user_payload = {**user, 'idNumber': id_number or user.get('idNumber', '')}
-            email_sent, email_error = _send_account_setup_email(svc, user_payload)
-            try:
-                svc.update_user(user_id, {'_emailSent': email_sent})
-            except Exception as fw_err:
-                print(f"[CREATE] Firestore metadata write failed: {fw_err}")
+
+            def _bg_send(svc=svc, user_payload=user_payload, user_id=user_id):
+                sent, err = _send_account_setup_email(svc, user_payload)
+                try:
+                    svc.update_user(user_id, {'_emailSent': sent})
+                except Exception as fw_err:
+                    print(f"[CREATE] Firestore metadata write failed: {fw_err}")
+                if err:
+                    print(f"[CREATE] Background email error: {err}")
+
+            threading.Thread(target=_bg_send, daemon=True).start()
+            # Optimistically report email as queued — UI won't hang
+            email_sent = True
         elif is_temp:
-            # No email address — the setup link cannot be delivered. The
-            # coordinator can use resend-email after adding one, or the user
-            # can use the in-app forgot-password flow.
             email_error = 'User has no email address'
 
         user.pop('password', None)

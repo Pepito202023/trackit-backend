@@ -548,15 +548,37 @@ def assign_supervisor(company_id):
     # coordinator dashboard does not show a stale link after reassignment.
     old_company_id = (supervisor.get('companyId') or '').strip()
     if old_company_id and old_company_id != company_id:
-        svc.update_company(old_company_id, {'supervisorId': '', 'supervisor': ''})
+        old_company = svc.get_company(old_company_id)
+        if old_company:
+            old_source = old_company.get('_source', 'companies')
+            if old_source == 'hte_profiles':
+                svc.update_hte_profile(old_company_id, {'supervisorId': '', 'supervisor': ''})
+            else:
+                svc.update_company(old_company_id, {'supervisorId': '', 'supervisor': ''})
+        else:
+            # Attempt both collections as fallback
+            svc.update_company(old_company_id, {'supervisorId': '', 'supervisor': ''})
+            try:
+                svc.update_hte_profile(old_company_id, {'supervisorId': '', 'supervisor': ''})
+            except Exception:
+                pass
         print(f"[assign-supervisor] Cleared stale supervisorId from old company '{old_company_id}'")
 
-    # Update company record
+    # Update the new company record (and its hte_profiles mirror if applicable)
+    record_source = company.get('_source', 'companies')
     company_update = {
-        'supervisorId':   supervisor_id,
-        'supervisor':     supervisor_name,
+        'supervisorId': supervisor_id,
+        'supervisor':   supervisor_name,
     }
-    cmp_result = svc.update_company(company_id, company_update)
+    if record_source == 'hte_profiles':
+        cmp_result = svc.update_hte_profile(company_id, company_update)
+    else:
+        cmp_result = svc.update_company(company_id, company_update)
+        # Also mirror to hte_profiles if a matching record exists
+        try:
+            svc.update_hte_profile(company_id, company_update)
+        except Exception:
+            pass
     if not cmp_result.get('success'):
         return jsonify({'error': cmp_result.get('error', 'Failed to update company')}), 400
 
@@ -567,6 +589,29 @@ def assign_supervisor(company_id):
         'company':     company.get('name', ''),
     })
 
+    # Cascade to students: update companyId/companyName/company for all students
+    # currently linked to this supervisor.  Uses Firestore batch writes (max 499 ops).
+    new_company_name = company.get('name', '')
+    try:
+        if svc.db:
+            student_docs = (svc.db.collection('users')
+                            .where('supervisorId', '==', supervisor_id)
+                            .get())
+            student_list = [d for d in student_docs if (d.to_dict().get('role', '') or '').lower() == 'student']
+            batch_size = 499
+            for i in range(0, len(student_list), batch_size):
+                batch = svc.db.batch()
+                for doc in student_list[i:i + batch_size]:
+                    batch.update(doc.reference, {
+                        'companyId':   company_id,
+                        'companyName': new_company_name,
+                        'company':     new_company_name,
+                    })
+                batch.commit()
+            print(f"[assign-supervisor] Cascaded company to {len(student_list)} student(s)")
+    except Exception as ce:
+        print(f"[assign-supervisor] Student cascade warning (non-fatal): {ce}")
+
     print(f"[assign-supervisor] Company '{company.get('name')}' linked to supervisor '{supervisor_name}' ({supervisor_id})")
     return jsonify({
         'success':        True,
@@ -574,6 +619,138 @@ def assign_supervisor(company_id):
         'companyName':    company.get('name', ''),
         'supervisorId':   supervisor_id,
         'supervisorName': supervisor_name,
+    }), 200
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ASSIGN ADVISER  POST /api/companies/<company_id>/assign-adviser
+# Links an Adviser user account to a company and vice versa.
+# ─────────────────────────────────────────────────────────────────────────────
+@company_bp.route('/<company_id>/assign-adviser', methods=['POST'])
+@jwt_required()
+def assign_adviser(company_id):
+    """
+    POST /api/companies/<company_id>/assign-adviser
+    Body: { "adviserId": "<user_id>", "adviserName": "<name>" }
+    Links the company to the adviser's user account:
+      - Clears adviserId/adviser from the adviser's previous company (both collections).
+      - Writes adviserId/adviser/adviserName to the new company record.
+      - Writes companyId/companyName/company to the adviser's users document.
+      - Cascades companyId/companyName/company to students linked to this adviser.
+    Only coordinators and chairpersons may call this.
+    """
+    from flask_jwt_extended import get_jwt_identity
+    svc = _get_service()
+    current_user_id = get_jwt_identity()
+    data = request.get_json() or {}
+
+    caller = svc.get_user(current_user_id)
+    if not caller:
+        return jsonify({'error': 'Caller not found'}), 403
+    role = (caller.get('role') or '').lower().strip()
+    role = {'admin': 'coordinator', 'employee': 'adviser'}.get(role, role)
+    if role not in ('coordinator', 'chairman'):
+        return jsonify({'error': 'Only coordinators or chairpersons can assign advisers'}), 403
+
+    company = svc.get_company(company_id)
+    if not company:
+        return jsonify({'error': 'Company not found'}), 404
+
+    adviser_id   = (data.get('adviserId') or '').strip()
+    adviser_name = (data.get('adviserName') or '').strip()
+
+    if not adviser_id:
+        return jsonify({'error': 'adviserId is required'}), 400
+
+    adviser = svc.get_user(adviser_id)
+    if not adviser:
+        return jsonify({'error': 'Adviser user not found'}), 404
+    adv_role = (adviser.get('role') or '').lower().strip()
+    adv_role = {'admin': 'coordinator', 'employee': 'adviser'}.get(adv_role, adv_role)
+    if adv_role != 'adviser':
+        return jsonify({'error': 'Selected user is not an Adviser'}), 400
+
+    if not adviser_name:
+        adviser_name = adviser.get('name', '')
+
+    # Clear adviserId from the adviser's previous company (both collections)
+    old_company_id = (adviser.get('companyId') or '').strip()
+    if old_company_id and old_company_id != company_id:
+        old_company = svc.get_company(old_company_id)
+        clear_fields = {'adviserId': '', 'adviser': '', 'adviserName': ''}
+        if old_company:
+            old_source = old_company.get('_source', 'companies')
+            if old_source == 'hte_profiles':
+                svc.update_hte_profile(old_company_id, clear_fields)
+            else:
+                svc.update_company(old_company_id, clear_fields)
+                try:
+                    svc.update_hte_profile(old_company_id, clear_fields)
+                except Exception:
+                    pass
+        else:
+            svc.update_company(old_company_id, clear_fields)
+            try:
+                svc.update_hte_profile(old_company_id, clear_fields)
+            except Exception:
+                pass
+        print(f"[assign-adviser] Cleared stale adviserId from old company '{old_company_id}'")
+
+    # Write adviser fields to the new company record
+    record_source = company.get('_source', 'companies')
+    company_update = {
+        'adviserId':   adviser_id,
+        'adviser':     adviser_name,
+        'adviserName': adviser_name,
+    }
+    if record_source == 'hte_profiles':
+        cmp_result = svc.update_hte_profile(company_id, company_update)
+    else:
+        cmp_result = svc.update_company(company_id, company_update)
+        try:
+            svc.update_hte_profile(company_id, company_update)
+        except Exception:
+            pass
+    if not cmp_result.get('success'):
+        return jsonify({'error': cmp_result.get('error', 'Failed to update company')}), 400
+
+    # Update adviser's user record so their dashboard shows the company
+    svc.update_user(adviser_id, {
+        'companyId':   company_id,
+        'companyName': company.get('name', ''),
+        'company':     company.get('name', ''),
+    })
+
+    # Cascade to students: update companyId/companyName/company for all students
+    # currently linked to this adviser.
+    new_company_name = company.get('name', '')
+    try:
+        if svc.db:
+            student_docs = (svc.db.collection('users')
+                            .where('adviserId', '==', adviser_id)
+                            .get())
+            student_list = [d for d in student_docs if (d.to_dict().get('role', '') or '').lower() == 'student']
+            batch_size = 499
+            for i in range(0, len(student_list), batch_size):
+                batch = svc.db.batch()
+                for doc in student_list[i:i + batch_size]:
+                    batch.update(doc.reference, {
+                        'companyId':   company_id,
+                        'companyName': new_company_name,
+                        'company':     new_company_name,
+                    })
+                batch.commit()
+            print(f"[assign-adviser] Cascaded company to {len(student_list)} student(s)")
+    except Exception as ce:
+        print(f"[assign-adviser] Student cascade warning (non-fatal): {ce}")
+
+    print(f"[assign-adviser] Company '{company.get('name')}' linked to adviser '{adviser_name}' ({adviser_id})")
+    return jsonify({
+        'success':     True,
+        'companyId':   company_id,
+        'companyName': company.get('name', ''),
+        'adviserId':   adviser_id,
+        'adviserName': adviser_name,
     }), 200
 
 

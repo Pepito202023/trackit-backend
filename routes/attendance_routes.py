@@ -896,6 +896,7 @@ def record_checkout():
         settings = {}
         student = None
 
+    PH_TZ_OFFSET = timedelta(hours=8)
     check_out_time = datetime.now(timezone.utc)
     check_out_iso  = check_out_time.isoformat()
     checkout_session = None

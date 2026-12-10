@@ -241,13 +241,12 @@ def _absolutize_attendance_record(record):
 def _enforce_gps_radius(svc: FirebaseService, user_id: str, latitude, longitude):
     """Check that the student's current coordinates are within their HTE GPS radius.
 
-    Returns None when the check passes (or cannot be evaluated), or a
-    (message, http_status) tuple when the student is outside the allowed radius.
-    When the student has no company assigned, or the company record has no
-    coordinates, the function returns None (allow — no data to enforce against).
+    Returns None when the check passes, or a (message, http_status) tuple when
+    the student is outside the allowed radius or verification cannot be completed.
+    Fail-closed: missing data or errors block attendance rather than allowing it.
     """
     if latitude is None or longitude is None:
-        return None  # coordinates missing — the caller already rejects this
+        return ('Student GPS coordinates are missing. Location is required for attendance.', 403)
 
     try:
         user = _get_current_user(svc, user_id)
@@ -256,24 +255,24 @@ def _enforce_gps_radius(svc: FirebaseService, user_id: str, latitude, longitude)
 
         company_id = (user.get('companyId') or '').strip()
         if not company_id:
-            # Student not yet assigned to a company — cannot enforce
-            return None
+            # Student not yet assigned to a company — block
+            return ('You are not assigned to an HTE. Please contact your coordinator.', 403)
 
         company = svc.get_company(company_id)
         if not company:
-            return None  # company record not found — cannot enforce
+            return ('Your assigned HTE could not be found. Please contact your coordinator.', 403)
 
         hte_lat = company.get('latitude')
         hte_lng = company.get('longitude')
         if hte_lat is None or hte_lng is None:
-            # Company has no geocoded coordinates (e.g. geocoding failed on save)
-            return None
+            # Company has no geocoded coordinates — block
+            return ('Cannot verify your location. Your HTE has no registered GPS coordinates. Please contact your coordinator.', 403)
 
         try:
             hte_lat = float(hte_lat)
             hte_lng = float(hte_lng)
         except (TypeError, ValueError):
-            return None
+            return ('Cannot verify your location. Your HTE has no registered GPS coordinates. Please contact your coordinator.', 403)
 
         radius = company.get('gpsRadius')
         try:
@@ -293,9 +292,8 @@ def _enforce_gps_radius(svc: FirebaseService, user_id: str, latitude, longitude)
                 403
             )
     except Exception as e:
-        print(f"[GPS RADIUS] check failed (non-fatal): {e}")
-        # Fail open on unexpected errors — the client has already enforced the
-        # check; a backend error should not block legitimate attendance.
+        print(f"[GPS RADIUS] check failed: {e}")
+        return ('Location verification failed due to a server error. Please try again.', 500)
 
     return None
 

@@ -1470,39 +1470,3 @@ def delete_user_by_id_number(id_number):
         return jsonify({'success': True, 'deleted': deleted, 'message': f'Removed {deleted} record(s) with idNumber={id_number}'}), 200
     except Exception as e:
         return jsonify({'error': str(e)}), 500
-
-
-# ─────────────────────────────────────────────
-# FCM TOKEN  POST /api/users/fcm-token
-# ─────────────────────────────────────────────
-@user_bp.route('/fcm-token', methods=['POST'])
-@jwt_required()
-def save_fcm_token():
-    """Store a device FCM token on a user document.
-
-    Body: { "userId": "...", "token": "..." }
-    Any authenticated user may update their own token; coordinators may update any user.
-    """
-    svc = _get_service()
-    current_user_id = get_jwt_identity()
-    data = request.get_json() or {}
-
-    target_user_id = (data.get('userId') or '').strip()
-    token = (data.get('token') or '').strip()
-
-    if not target_user_id:
-        return jsonify({'error': 'userId is required'}), 400
-    if not token:
-        return jsonify({'error': 'token is required'}), 400
-
-    # Only allow users to update their own token (coordinators can update any)
-    caller = svc.get_user(current_user_id)
-    caller_role = _effective_role((caller or {}).get('role', ''))
-    if target_user_id != current_user_id and caller_role not in ('coordinator', 'chairman', 'admin'):
-        return jsonify({'error': 'Forbidden'}), 403
-
-    try:
-        svc.db.collection('users').document(target_user_id).update({'fcmToken': token})
-        return jsonify({'success': True}), 200
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500

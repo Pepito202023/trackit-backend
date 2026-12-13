@@ -1,12 +1,12 @@
 """
 TrackIt — SMS Service
-Sends SMS notifications via Semaphore (semaphore.co — Philippine SMS gateway).
+Sends SMS notifications via PhilSMS (philsms.com — Philippine SMS gateway).
 
 Configuration (set in environment variables or backend/.env):
-  SEMAPHORE_API_KEY      Your Semaphore API key
-  SEMAPHORE_SENDER_NAME  Alphanumeric sender name, max 11 chars (default: TrackIt)
+  PHILSMS_API_TOKEN    Your PhilSMS API token (Bearer token from your dashboard)
+  PHILSMS_SENDER_ID    Alphanumeric sender ID, max 11 chars (default: TrackIt)
 
-Semaphore API reference: https://semaphore.co/docs
+PhilSMS API reference: https://app.philsms.com/developers/documentation
 """
 
 import os
@@ -14,7 +14,7 @@ import re
 import requests
 from pathlib import Path
 
-SEMAPHORE_API_URL = 'https://api.semaphore.co/api/v4/messages'
+PHILSMS_API_URL = 'https://app.philsms.com/api/v3/sms/send'
 _PH_NUMBER_RE = re.compile(r'^(\+63|0)9\d{9}$')
 
 _last_sms_error = None
@@ -44,9 +44,9 @@ def _set_sms_error(msg: str):
 def _get_sms_config():
     """Read SMS credentials from environment at call time (never at import time)."""
     _ensure_dotenv()
-    api_key = (os.environ.get('SEMAPHORE_API_KEY') or '').strip()
-    sender_name = (os.environ.get('SEMAPHORE_SENDER_NAME') or 'TrackIt').strip()
-    return api_key, sender_name
+    api_token = (os.environ.get('PHILSMS_API_TOKEN') or '').strip()
+    sender_id = (os.environ.get('PHILSMS_SENDER_ID') or 'TrackIt').strip()
+    return api_token, sender_id
 
 
 def validate_ph_number(number: str) -> bool:
@@ -57,16 +57,18 @@ def validate_ph_number(number: str) -> bool:
 
 
 def normalize_ph_number(number: str) -> str:
-    """Convert 09XXXXXXXXX to +639XXXXXXXXX; leave +639... unchanged."""
+    """Convert 09XXXXXXXXX to 639XXXXXXXXX (PhilSMS format); leave 639... unchanged."""
     n = (number or '').strip()
+    if n.startswith('+63'):
+        return n[1:]   # strip leading +, keep 63...
     if n.startswith('0'):
-        return '+63' + n[1:]
+        return '63' + n[1:]
     return n
 
 
 def send_sms(to: str, message: str):
     """
-    Send an SMS via Semaphore.
+    Send an SMS via PhilSMS.
 
     Returns:
         (True, None)           on success
@@ -79,10 +81,10 @@ def send_sms(to: str, message: str):
         _set_sms_error(msg)
         return False, msg
 
-    api_key, sender_name = _get_sms_config()
+    api_token, sender_id = _get_sms_config()
 
-    if not api_key:
-        msg = 'SMS not configured — set SEMAPHORE_API_KEY in backend/.env'
+    if not api_token:
+        msg = 'SMS not configured — set PHILSMS_API_TOKEN in backend/.env'
         _set_sms_error(msg)
         return False, msg
 
@@ -90,12 +92,17 @@ def send_sms(to: str, message: str):
 
     try:
         resp = requests.post(
-            SEMAPHORE_API_URL,
-            data={
-                'apikey': api_key,
-                'number': normalized,
+            PHILSMS_API_URL,
+            headers={
+                'Authorization': f'Bearer {api_token}',
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+            },
+            json={
+                'recipient': normalized,
+                'sender_id': sender_id,
+                'type': 'plain',
                 'message': message,
-                'sendername': sender_name,
             },
             timeout=15,
         )
@@ -105,11 +112,24 @@ def send_sms(to: str, message: str):
         return False, msg
 
     if resp.status_code in (200, 201):
-        _last_sms_error = None
-        print(f"[SMS] [OK] Sent to {normalized}")
-        return True, None
+        try:
+            body = resp.json()
+            if body.get('status') == 'success':
+                _last_sms_error = None
+                print(f"[SMS] [OK] Sent to {normalized}")
+                return True, None
+            # PhilSMS returned 200 but with an error status in the body
+            err = body.get('message', resp.text[:200])
+            msg = f'PhilSMS error: {err}'
+        except ValueError:
+            # Non-JSON 200 — treat as success
+            _last_sms_error = None
+            print(f"[SMS] [OK] Sent to {normalized}")
+            return True, None
+        _set_sms_error(msg)
+        return False, msg
 
-    msg = f'Semaphore API error {resp.status_code}: {resp.text[:200]}'
+    msg = f'PhilSMS API error {resp.status_code}: {resp.text[:200]}'
     _set_sms_error(msg)
     return False, msg
 

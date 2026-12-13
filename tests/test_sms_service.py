@@ -32,8 +32,9 @@ class TestValidatePhNumber(unittest.TestCase):
 class TestNormalizePhNumber(unittest.TestCase):
 
     def test_normalize(self):
-        self.assertEqual(normalize_ph_number('09171234567'), '+639171234567')
-        self.assertEqual(normalize_ph_number('+639171234567'), '+639171234567')
+        # PhilSMS expects 639XXXXXXXXX (no leading +)
+        self.assertEqual(normalize_ph_number('09171234567'), '639171234567')
+        self.assertEqual(normalize_ph_number('+639171234567'), '639171234567')
 
 
 class TestBuildAccountSms(unittest.TestCase):
@@ -54,32 +55,29 @@ class TestBuildAccountSms(unittest.TestCase):
 class TestSendSms(unittest.TestCase):
 
     def test_send_sms_not_configured(self):
-        """With no API key set, send_sms returns (False, ...) without network call."""
-        with patch.dict(os.environ, {'SEMAPHORE_API_KEY': ''}, clear=False):
-            # Ensure dotenv doesn't load a real key by patching _ensure_dotenv
-            with patch('services.sms_service._ensure_dotenv'):
-                # Also clear the env var in case it was loaded before
-                old = os.environ.pop('SEMAPHORE_API_KEY', None)
-                os.environ['SEMAPHORE_API_KEY'] = ''
-                try:
-                    with patch('requests.post') as mock_post:
-                        ok, err = send_sms('09171234567', 'test')
-                        self.assertFalse(ok)
-                        self.assertIsNotNone(err)
-                        mock_post.assert_not_called()
-                finally:
-                    if old is not None:
-                        os.environ['SEMAPHORE_API_KEY'] = old
-                    else:
-                        os.environ.pop('SEMAPHORE_API_KEY', None)
+        """With no API token set, send_sms returns (False, ...) without network call."""
+        with patch('services.sms_service._ensure_dotenv'):
+            old = os.environ.pop('PHILSMS_API_TOKEN', None)
+            os.environ['PHILSMS_API_TOKEN'] = ''
+            try:
+                with patch('requests.post') as mock_post:
+                    ok, err = send_sms('09171234567', 'test')
+                    self.assertFalse(ok)
+                    self.assertIsNotNone(err)
+                    mock_post.assert_not_called()
+            finally:
+                if old is not None:
+                    os.environ['PHILSMS_API_TOKEN'] = old
+                else:
+                    os.environ.pop('PHILSMS_API_TOKEN', None)
 
     def test_send_sms_success(self):
-        """With a valid API key and a 200 response, send_sms returns (True, None)."""
+        """With a valid API token and a 200 success response, send_sms returns (True, None)."""
         mock_resp = MagicMock()
         mock_resp.status_code = 200
-        mock_resp.text = 'OK'
+        mock_resp.json.return_value = {'status': 'success', 'data': 'ok'}
         with patch('services.sms_service._ensure_dotenv'):
-            with patch.dict(os.environ, {'SEMAPHORE_API_KEY': 'test_key_123'}):
+            with patch.dict(os.environ, {'PHILSMS_API_TOKEN': 'test_token_123'}):
                 with patch('requests.post', return_value=mock_resp) as mock_post:
                     ok, err = send_sms('09171234567', 'hello')
                     self.assertTrue(ok)
@@ -92,7 +90,7 @@ class TestSendSms(unittest.TestCase):
         mock_resp.status_code = 400
         mock_resp.text = 'Bad request'
         with patch('services.sms_service._ensure_dotenv'):
-            with patch.dict(os.environ, {'SEMAPHORE_API_KEY': 'test_key_123'}):
+            with patch.dict(os.environ, {'PHILSMS_API_TOKEN': 'test_token_123'}):
                 with patch('requests.post', return_value=mock_resp):
                     ok, err = send_sms('09171234567', 'hello')
                     self.assertFalse(ok)

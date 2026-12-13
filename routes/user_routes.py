@@ -85,6 +85,83 @@ def _current_user_role(svc: FirebaseService) -> str:
     return _effective_role(current.get('role', ''))
 
 
+def _assignment_scan(svc: FirebaseService, kind: str) -> dict:
+    """Return {'ids': set, 'names': set} of supervisors/advisers currently
+    assigned to a partner company.
+
+    Firestore is the source of truth: both the 'companies' and 'hte_profiles'
+    collections are scanned for supervisorId/adviserId links (plus legacy
+    name-only links), and 'company_assignments' claims are included when the
+    company they name still exists. Deleted companies / cleared assignments
+    stop matching, so the person becomes available again immediately.
+    """
+    id_field, name_field, extra_name_fields = {
+        'supervisor': ('supervisorId', 'supervisor', ()),
+        'adviser':    ('adviserId',    'adviser',   ('adviserName',)),
+    }.get(kind, ('', '', ()))
+
+    ids, names = set(), set()
+    known_company_ids = set()
+    records = []
+    for getter_name in ('get_companies', 'get_hte_profiles'):
+        getter = getattr(svc, getter_name, None)
+        if getter is None:
+            continue
+        try:
+            batch = getter() or []
+        except Exception as e:
+            print(f"[availability] {getter_name} scan skipped: {e}")
+            continue
+        try:
+            records.extend([r for r in batch if isinstance(r, dict)])
+        except Exception as e:
+            print(f"[availability] {getter_name} read skipped: {e}")
+
+    for rec in records:
+        rid = (rec.get('id') or '').strip()
+        if rid:
+            known_company_ids.add(rid)
+        held_id = (rec.get(id_field) or '').strip() if id_field else ''
+        if held_id:
+            ids.add(held_id)
+        for nf in (name_field,) + tuple(extra_name_fields):
+            held_name = (rec.get(nf) or '').strip().lower() if nf else ''
+            if held_name:
+                names.add(held_name)
+
+    try:
+        claims = svc.get_company_assignment_claims() or []
+    except Exception as e:
+        print(f"[availability] claim scan skipped: {e}")
+        claims = []
+    for claim in claims:
+        if not isinstance(claim, dict):
+            continue
+        if (claim.get('kind') or '').strip().lower() != kind:
+            continue
+        uid = (claim.get('userId') or '').strip()
+        cid = (claim.get('companyId') or '').strip()
+        if not uid or not cid:
+            continue
+        if cid in known_company_ids:
+            ids.add(uid)
+            continue
+        try:
+            exists = bool((svc.get_company(cid) or {}).get('id'))
+        except Exception:
+            exists = False
+        if exists:
+            ids.add(uid)
+    return {'ids': ids, 'names': names}
+
+
+def _availability_filters() -> tuple:
+    """Parse ?available=1&include=<ids> query params."""
+    available = (request.args.get('available') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+    include_ids = {x.strip() for x in (request.args.get('include') or '').split(',') if x.strip()}
+    return available, include_ids
+
+
 def _send_account_setup_email(svc: FirebaseService, user: dict) -> tuple:
     """Generate a temp password, store it, and email the credentials to the user.
     Returns (sent: bool, error: str|None)."""
@@ -491,9 +568,12 @@ def resend_sms(user_id):
 @user_bp.route('/advisers', methods=['GET'])
 @jwt_required()
 def list_advisers():
-    """List advisers (optional ?search= for name filter)."""
+    """List advisers (optional ?search=, plus ?available=1&include=<ids> to
+    return only advisers not currently assigned to another partner company)."""
     svc = _get_service()
     search = (request.args.get('search') or '').strip().lower()
+    available, include_ids = _availability_filters()
+    assigned = _assignment_scan(svc, 'adviser') if available else {'ids': set(), 'names': set()}
 
     source = []
     try:
@@ -516,6 +596,9 @@ def list_advisers():
         name = (u.get('name') or '').strip()
         if search and search not in name.lower():
             continue
+        if available and uid not in include_ids:
+            if uid in assigned['ids'] or name.lower() in assigned['names']:
+                continue
         advisers.append({
             'id': uid,
             'name': name,
@@ -533,19 +616,26 @@ def list_advisers():
 @user_bp.route('/supervisors', methods=['GET'])
 @jwt_required()
 def list_supervisors():
-    """List supervisors (optional ?search= for name filter)."""
+    """List supervisors (optional ?search=, plus ?available=1&include=<ids>
+    to return only supervisors not assigned to another partner company)."""
     svc = _get_service()
     search = (request.args.get('search') or '').strip().lower()
+    available, include_ids = _availability_filters()
+    assigned = _assignment_scan(svc, 'supervisor') if available else {'ids': set(), 'names': set()}
 
     supervisors = []
     for u in svc.get_all_users():
         if _effective_role(u.get('role', '')) != 'supervisor':
             continue
+        uid = u.get('id')
         name = (u.get('name') or '').strip()
         if search and search not in name.lower():
             continue
+        if available and uid not in include_ids:
+            if uid in assigned['ids'] or name.lower() in assigned['names']:
+                continue
         supervisors.append({
-            'id': u.get('id'),
+            'id': uid,
             'name': name,
             'department': u.get('department', ''),
             'company': u.get('company', ''),

@@ -40,6 +40,187 @@ def _get_service() -> FirebaseService:
     return _firebase_service
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# ASSIGNMENT AVAILABILITY HELPERS
+# Firestore is the source of truth: a supervisor/adviser counts as assigned
+# when any company or HTE profile record still references them (by id or by
+# exact name), or when an assignment claim names a company that still exists.
+# ─────────────────────────────────────────────────────────────────────────────
+_ASSIGN_KIND_FIELDS = {
+    'supervisor': ('supervisorId', 'supervisor', ('supervisor',)),
+    'adviser':    ('adviserId',    'adviser',   ('adviser', 'adviserName')),
+}
+
+
+def _iter_company_records(svc):
+    """Yield every company / HTE profile record Firestore holds."""
+    for getter in (svc.get_companies, getattr(svc, 'get_hte_profiles', None)):
+        if getter is None:
+            continue
+        try:
+            for rec in (getter() or []):
+                if isinstance(rec, dict):
+                    yield rec
+        except Exception as e:
+            print(f"[assignments] record scan skipped: {e}")
+
+
+def _claim_conflict(svc, kind, user_id):
+    """Return the claim dict holding this supervisor/adviser, or None."""
+    try:
+        for claim in (svc.get_company_assignment_claims() or []):
+            if not isinstance(claim, dict):
+                continue
+            if (claim.get('kind') or '').strip().lower() != kind:
+                continue
+            if (claim.get('userId') or '').strip() == user_id:
+                return claim
+    except Exception as e:
+        print(f"[assignments] claim scan skipped: {e}")
+    return None
+
+
+def _assigned_elsewhere(svc, kind, user_id, exclude_company_id=''):
+    """Return the company record currently holding this user, or None."""
+    if not user_id:
+        return None
+    user = None
+    try:
+        user = svc.get_user(user_id)
+    except Exception:
+        user = None
+    uname = ((user or {}).get('name') or '').strip().lower()
+    id_field, name_field, _ = _ASSIGN_KIND_FIELDS.get(kind, ('', '', ()))
+    exclude = (exclude_company_id or '').strip()
+
+    for rec in _iter_company_records(svc):
+        rid = (rec.get('id') or '').strip()
+        if rid and rid == exclude:
+            continue
+        held_id = (rec.get(id_field) or '').strip() if id_field else ''
+        held_name = (rec.get(name_field) or '').strip().lower() if name_field else ''
+        if held_id == user_id or (uname and held_name == uname):
+            return rec
+
+    claim = _claim_conflict(svc, kind, user_id)
+    if claim:
+        cid = (claim.get('companyId') or '').strip()
+        if cid and cid != exclude:
+            named = None
+            try:
+                named = svc.get_company(cid)
+            except Exception:
+                named = None
+            return {'id': cid, 'name': (named or {}).get('name') or cid}
+    return None
+
+
+def _conflict_response(kind, conflict):
+    label = 'Supervisor' if kind == 'supervisor' else 'Adviser'
+    where = (conflict.get('name') or conflict.get('id') or 'another partner company')
+    return jsonify({'error': f'{label} is already assigned to {where}. '
+                             'Remove that assignment first.'}), 409
+
+
+def _clear_record_assignment(svc, company_id, fields):
+    """Clear assignment fields on a company record in whichever collection holds it."""
+    try:
+        if svc.update_company(company_id, dict(fields)).get('success'):
+            return
+    except Exception as e:
+        print(f"[assignments] clear via companies failed: {e}")
+    try:
+        svc.update_hte_profile(company_id, dict(fields))
+    except Exception as e:
+        print(f"[assignments] clear via hte_profiles failed: {e}")
+
+
+def _clear_other_assignments(svc, kind, user_id, exclude_company_id=''):
+    """Strip this supervisor/adviser from every OTHER company record.
+
+    Keeps a link from ever existing on two companies at once: the assign
+    endpoints intentionally move a person, so older records are cleared while
+    the caller keeps exclusive ownership of the assignment.
+    """
+    if not user_id:
+        return
+    id_field, name_field, _ = _ASSIGN_KIND_FIELDS.get(kind, ('', '', ()))
+    clear_fields = {id_field: '', name_field: ''}
+    exclude = (exclude_company_id or '').strip()
+    user = None
+    try:
+        user = svc.get_user(user_id)
+    except Exception:
+        user = None
+    uname = ((user or {}).get('name') or '').strip().lower()
+
+    for rec in _iter_company_records(svc):
+        rid = (rec.get('id') or '').strip()
+        if rid and rid == exclude:
+            continue
+        held_id = (rec.get(id_field) or '').strip() if id_field else ''
+        held_name = (rec.get(name_field) or '').strip().lower() if name_field else ''
+        if held_id == user_id or (uname and held_name == uname):
+            target = rid or (rec.get('companyId') or '')
+            if target:
+                _clear_record_assignment(svc, target, clear_fields)
+    _release_assignment(svc, kind, user_id)
+
+
+def _claim_assignment(svc, kind, user_id, company_id, allow_takeover=False):
+    """Best-effort claim write; logs only (guards already ran before writes)."""
+    try:
+        result = svc.claim_company_assignment(kind, user_id, company_id,
+                                              allow_takeover=allow_takeover)
+        if not result.get('success'):
+            print(f"[assignments] claim {kind} {user_id} -> {company_id} rejected: {result.get('error')}")
+    except Exception as e:
+        print(f"[assignments] claim {kind} {user_id} -> {company_id} failed: {e}")
+
+
+def _release_assignment(svc, kind, user_id):
+    if not user_id:
+        return
+    try:
+        svc.release_company_assignment(kind, user_id)
+    except Exception as e:
+        print(f"[assignments] release {kind} {user_id} failed: {e}")
+
+
+def _link_user_company(svc, user_id, company):
+    """Mirror the company assignment onto the supervisor/adviser user record."""
+    if not user_id or not company:
+        return
+    try:
+        svc.update_user(user_id, {
+            'companyId':   company.get('id', ''),
+            'companyName': company.get('name', ''),
+            'company':     company.get('name', ''),
+        })
+    except Exception as e:
+        print(f"[assignments] link user {user_id} to company failed: {e}")
+
+
+def _unlink_user_company(svc, user_id, kind):
+    """Free a supervisor/adviser user record from its (now removed) company."""
+    if not user_id:
+        return
+    try:
+        user = svc.get_user(user_id)
+    except Exception:
+        user = None
+    if not user:
+        return
+    role = (user.get('role') or '').lower().strip()
+    role = {'admin': 'coordinator', 'employee': 'adviser'}.get(role, role)
+    if role != kind:
+        return
+    try:
+        svc.update_user(user_id, {'companyId': '', 'companyName': '', 'company': ''})
+    except Exception as e:
+        print(f"[assignments] unlink user {user_id} failed: {e}")
+
+
 # ─────────────────────────────────────────────
 # LIST  GET /api/companies[?search=<name>]
 # ─────────────────────────────────────────────
@@ -163,6 +344,7 @@ def create_company():
     name = data.get('name', '').strip()
     address = data.get('address', '').strip()
     supervisor = data.get('supervisor', '').strip()
+    supervisor_id = (data.get('supervisorId') or '').strip()
     contact = data.get('contact', '').strip()
     status = data.get('status', 'active').strip()
     description = data.get('description', '').strip()
@@ -181,10 +363,21 @@ def create_company():
     if not name:
         return jsonify({'error': 'Company name is required'}), 400
 
+    # Duplicate-assignment guard: the selected supervisor/adviser must not
+    # already be linked to another partner company (Firestore is the source
+    # of truth, so concurrent coordinators are checked server-side).
+    for kind, user_id in (('supervisor', supervisor_id), ('adviser', adviser_id)):
+        if not user_id:
+            continue
+        conflict = _assigned_elsewhere(svc, kind, user_id)
+        if conflict:
+            return _conflict_response(kind, conflict)
+
     company_data = {
         'name': name,
         'address': address,
         'supervisor': supervisor,
+        'supervisorId': supervisor_id,
         'contact': contact,
         'status': status,
         'description': description,
@@ -194,6 +387,7 @@ def create_company():
         'documentType': document_type,
         'adviser': adviser,
         'adviserId': adviser_id,
+        'adviserName': adviser,
         'requiredSkills': required_skills,
         'internCapacity': intern_capacity,
         'totalSlots': intern_capacity,
@@ -208,7 +402,15 @@ def create_company():
     result = svc.create_company(company_data)
 
     if result.get('success'):
-        return jsonify(result['company']), 201
+        created = result.get('company') or company_data
+        _co_cache_clear()
+        # Record assignment claims and link the user records so the
+        # supervisor/adviser is immediately hidden from other company forms.
+        for kind, user_id in (('supervisor', supervisor_id), ('adviser', adviser_id)):
+            if user_id:
+                _claim_assignment(svc, kind, user_id, created.get('id', ''))
+                _link_user_company(svc, user_id, created)
+        return jsonify(created), 201
     return jsonify({'error': result.get('error', 'Failed to create company')}), 400
 
 
@@ -243,8 +445,8 @@ def update_company(company_id):
 
     allowed = {'name', 'address', 'supervisor', 'contact', 'contactPhone', 'status', 'description', 'logo',
                'document', 'documentName', 'documentType',
-               'internCapacity', 'totalSlots', 'availableSlots', 'adviser', 'adviserId', 'requiredSkills',
-               'latitude', 'longitude', 'gpsRadius'}
+               'internCapacity', 'totalSlots', 'availableSlots', 'adviser', 'adviserId', 'adviserName', 'requiredSkills',
+               'latitude', 'longitude', 'gpsRadius', 'supervisorId'}
     update_data = {k: v for k, v in data.items() if k in allowed}
 
     # Cast slot/capacity fields to int
@@ -255,13 +457,68 @@ def update_company(company_id):
             except (TypeError, ValueError):
                 return jsonify({'error': f'{int_field} must be a number'}), 400
 
+    # Normalise assignment ids so guards below always see plain strings
+    for id_field in ('supervisorId', 'adviserId'):
+        if id_field in update_data:
+            try:
+                update_data[id_field] = str(update_data[id_field] or '').strip()
+            except Exception:
+                update_data[id_field] = ''
+
     if not update_data:
         return jsonify({'error': 'No valid fields to update'}), 400
+
+    company = None
+    try:
+        company = svc.get_company(company_id)
+    except Exception:
+        company = None
+    old_supervisor_id = ((company or {}).get('supervisorId') or '').strip()
+    old_adviser_id = ((company or {}).get('adviserId') or '').strip()
+
+    # Duplicate-assignment guard + claim bookkeeping for the new selections
+    for kind, id_field in (('supervisor', 'supervisorId'), ('adviser', 'adviserId')):
+        new_id = update_data.get(id_field, None)
+        if new_id is None:
+            continue
+        if new_id:
+            conflict = _assigned_elsewhere(svc, kind, new_id, exclude_company_id=company_id)
+            if conflict:
+                return _conflict_response(kind, conflict)
+        elif kind == 'supervisor' and old_supervisor_id and old_supervisor_id != new_id:
+            # Assignment cleared: free the supervisor immediately
+            _release_assignment(svc, 'supervisor', old_supervisor_id)
+            _unlink_user_company(svc, old_supervisor_id, 'supervisor')
+        elif kind == 'adviser' and old_adviser_id and old_adviser_id != new_id:
+            # Assignment cleared: free the adviser immediately
+            _release_assignment(svc, 'adviser', old_adviser_id)
+            _unlink_user_company(svc, old_adviser_id, 'adviser')
 
     result = svc.update_company(company_id, update_data)
 
     if result.get('success'):
-        return jsonify(result['company']), 200
+        updated = result.get('company') or {}
+        _co_cache_clear()
+        for kind, new_id, old_id in (
+                ('supervisor', update_data.get('supervisorId'), old_supervisor_id),
+                ('adviser', update_data.get('adviserId'), old_adviser_id)):
+            if new_id is None:
+                continue
+            if new_id:
+                _claim_assignment(svc, kind, new_id, company_id, allow_takeover=True)
+                _link_user_company(svc, new_id, updated or {'id': company_id, 'name': updated.get('name', '')})
+            elif old_id and old_id != new_id:
+                _release_assignment(svc, kind, old_id)
+        # Mirror assignment changes to the hte_profiles copy when one exists,
+        # so availability scans never read a stale supervisor/adviser link.
+        mirror_keys = {'supervisor', 'supervisorId', 'adviser', 'adviserId', 'adviserName'}
+        mirror_fields = {k: v for k, v in update_data.items() if k in mirror_keys}
+        if mirror_fields:
+            try:
+                svc.update_hte_profile(company_id, mirror_fields)
+            except Exception as mirror_err:
+                print(f"[update_company] hte_profiles mirror skipped (non-fatal): {mirror_err}")
+        return jsonify(updated), 200
     return jsonify({'error': result.get('error', 'Update failed')}), 400
 
 
@@ -274,17 +531,33 @@ def delete_company(company_id):
     """Delete a company by ID (also accepts ?name=<name> to delete by name as fallback)"""
     svc = _get_service()
 
+    # Capture the supervisor/adviser links before the record disappears so the
+    # accounts can be freed as soon as the company is deleted.
+    company = None
+    try:
+        company = svc.get_company(company_id)
+    except Exception:
+        company = None
+    company = company or {}
+    sup_id = (company.get('supervisorId') or '').strip()
+    adv_id = (company.get('adviserId') or '').strip()
+    company_name = (company.get('name') or '').strip()
+
     # Try by ID first
     result = svc.delete_company(company_id)
 
     # If ID-based delete failed, try name-based fallback
     if not result.get('success'):
-        name_hint = (request.args.get('name') or '').strip()
+        name_hint = (request.args.get('name') or '').strip() or company_name
         if name_hint:
             result = svc.delete_company_by_name(name_hint)
 
     if result.get('success'):
         _co_cache_clear()
+        # Free the supervisor and adviser immediately
+        for kind, user_id in (('supervisor', sup_id), ('adviser', adv_id)):
+            _release_assignment(svc, kind, user_id)
+            _unlink_user_company(svc, user_id, kind)
         return jsonify({'message': 'Company deleted successfully'}), 200
     return jsonify({'error': result.get('error', 'Delete failed')}), 400
 
@@ -544,6 +817,10 @@ def assign_supervisor(company_id):
     if not supervisor_name:
         supervisor_name = supervisor.get('name', '')
 
+    # Server-side duplicate prevention: strip this supervisor from any other
+    # company that still references them before the new link is written.
+    _clear_other_assignments(svc, 'supervisor', supervisor_id, exclude_company_id=company_id)
+
     # Clear supervisorId from the supervisor's previous company so the
     # coordinator dashboard does not show a stale link after reassignment.
     old_company_id = (supervisor.get('companyId') or '').strip()
@@ -588,6 +865,9 @@ def assign_supervisor(company_id):
         'companyName': company.get('name', ''),
         'company':     company.get('name', ''),
     })
+
+    # Record the claim so concurrent coordinators cannot grab the same supervisor
+    _claim_assignment(svc, 'supervisor', supervisor_id, company_id, allow_takeover=True)
 
     # Cascade to students: update companyId/companyName/company for all students
     # currently linked to this supervisor.  Uses Firestore batch writes (max 499 ops).
@@ -673,6 +953,10 @@ def assign_adviser(company_id):
     if not adviser_name:
         adviser_name = adviser.get('name', '')
 
+    # Server-side duplicate prevention: strip this adviser from any other
+    # company that still references them before the new link is written.
+    _clear_other_assignments(svc, 'adviser', adviser_id, exclude_company_id=company_id)
+
     # Clear adviserId from the adviser's previous company (both collections)
     old_company_id = (adviser.get('companyId') or '').strip()
     if old_company_id and old_company_id != company_id:
@@ -720,6 +1004,9 @@ def assign_adviser(company_id):
         'companyName': company.get('name', ''),
         'company':     company.get('name', ''),
     })
+
+    # Record the claim so concurrent coordinators cannot grab the same adviser
+    _claim_assignment(svc, 'adviser', adviser_id, company_id, allow_takeover=True)
 
     # Cascade to students: update companyId/companyName/company for all students
     # currently linked to this adviser.

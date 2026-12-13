@@ -3515,6 +3515,104 @@ class FirebaseService:
             print(f"Error deleting company by name: {e}")
             return {'success': False, 'error': str(e)}
 
+    # ──────────────────────────────────────────────────────────────────────────
+    # COMPANY ASSIGNMENT CLAIMS (supervisor / adviser availability)
+    # One Firestore document per assigned supervisor/adviser in the
+    # 'company_assignments' collection: '<kind>:<userId>' ->
+    # {kind, userId, companyId, updatedAt}.  Writes run inside Firestore
+    # transactions so two coordinators saving concurrently cannot both claim
+    # the same supervisor/adviser for different companies.
+    # ──────────────────────────────────────────────────────────────────────────
+
+    ASSIGNMENT_KINDS = ('supervisor', 'adviser')
+
+    def _assignment_claims_store(self) -> dict:
+        if not hasattr(self, '_assignment_claims'):
+            self._assignment_claims = {}
+        return self._assignment_claims
+
+    def claim_company_assignment(self, kind: str, user_id: str, company_id: str,
+                                 allow_takeover: bool = False) -> Dict:
+        """Record that user_id is the supervisor/adviser of company_id.
+
+        Returns {'success': True} when the claim was recorded, or
+        {'success': False, 'error': ..., 'companyId': ...} when the user is
+        already claimed by a different company and takeover is not allowed.
+        """
+        kind = (kind or '').strip().lower()
+        user_id = (user_id or '').strip()
+        company_id = (company_id or '').strip()
+        if kind not in self.ASSIGNMENT_KINDS or not user_id or not company_id:
+            return {'success': False, 'error': 'Invalid assignment claim parameters'}
+
+        doc_id = f"{kind}:{user_id}"
+        data = {
+            'kind': kind,
+            'userId': user_id,
+            'companyId': company_id,
+            'updatedAt': datetime.now().isoformat(),
+        }
+        try:
+            if self.db:
+                doc_ref = self.db.collection('company_assignments').document(doc_id)
+
+                @firestore.transactional
+                def _claim(transaction):
+                    snap = transaction.get(doc_ref)
+                    existing = snap.to_dict() if snap.exists else None
+                    if existing:
+                        held = (existing.get('companyId') or '').strip()
+                        if held and held != company_id and not allow_takeover:
+                            return {'success': False, 'error': 'already-assigned',
+                                    'companyId': held}
+                    transaction.set(doc_ref, data)
+                    return {'success': True}
+
+                return _claim(self.db.transaction())
+
+            store = self._assignment_claims_store()
+            existing = store.get(doc_id) or {}
+            held = (existing.get('companyId') or '').strip()
+            if held and held != company_id and not allow_takeover:
+                return {'success': False, 'error': 'already-assigned', 'companyId': held}
+            store[doc_id] = dict(data)
+            return {'success': True}
+        except Exception as e:
+            print(f"[claim_company_assignment] {kind} {user_id} -> {company_id} failed: {e}")
+            return {'success': False, 'error': str(e)}
+
+    def release_company_assignment(self, kind: str, user_id: str) -> Dict:
+        """Remove the supervisor/adviser claim so the user becomes available again."""
+        kind = (kind or '').strip().lower()
+        user_id = (user_id or '').strip()
+        if kind not in self.ASSIGNMENT_KINDS or not user_id:
+            return {'success': False, 'error': 'Invalid assignment release parameters'}
+        doc_id = f"{kind}:{user_id}"
+        try:
+            if self.db:
+                self.db.collection('company_assignments').document(doc_id).delete()
+                return {'success': True}
+            self._assignment_claims_store().pop(doc_id, None)
+            return {'success': True}
+        except Exception as e:
+            print(f"[release_company_assignment] {kind} {user_id} failed: {e}")
+            return {'success': False, 'error': str(e)}
+
+    def get_company_assignment_claims(self) -> List[Dict]:
+        """List every supervisor/adviser claim currently stored in Firestore."""
+        try:
+            if self.db:
+                claims = []
+                for doc in self.db.collection('company_assignments').get():
+                    d = doc.to_dict() or {}
+                    d.setdefault('kind', doc.id.split(':', 1)[0])
+                    claims.append(d)
+                return claims
+            return [dict(v) for v in self._assignment_claims_store().values()]
+        except Exception as e:
+            print(f"[get_company_assignment_claims] failed: {e}")
+            return []
+
     # Evaluation Methods
     def get_evaluation_criteria(self) -> List[Dict]:
         """Get all evaluation criteria"""

@@ -1,6 +1,10 @@
 # Firebase service account credentials — never commit these
 serviceAccountKey.json
 login-system-292a0-firebase-adminsdk-*.json
+*-firebase-adminsdk-*.json
+new_firebase_env.txt
+firebase_backup.json
+resend_err.txt
 
 # Python
 __pycache__/

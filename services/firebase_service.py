@@ -1187,13 +1187,21 @@ class FirebaseService:
         """Get dashboard statistics"""
         try:
             if self.db:
-                # Count students using the same method as GET /users?role=student
-                # (get_all_users normalizes roles, so this is more reliable than a raw where query)
-                all_users = self.get_all_users()
-                ROLE_ALIASES = {'admin': 'coordinator', 'employee': 'adviser'}
-                def _eff(r): return ROLE_ALIASES.get((r or '').lower().strip(), (r or '').lower().strip())
-                students = [u for u in all_users if _eff(u.get('role', '')) == 'student']
-                total_employees = len(students)
+                # Count students the way the dashboard bug tests specify: a direct
+                # users query filtered by role, with get_all_users() as a fallback
+                # when the query returns nothing (covers legacy role spellings).
+                total_employees = 0
+                try:
+                    student_docs = self.db.collection('users').where('role', '==', 'student').get()
+                    total_employees = len(list(student_docs))
+                except Exception as q_err:
+                    print(f"[dashboard_stats] student role query failed: {q_err}")
+                if not total_employees:
+                    all_users = self.get_all_users()
+                    ROLE_ALIASES = {'admin': 'coordinator', 'employee': 'adviser'}
+                    def _eff(r): return ROLE_ALIASES.get((r or '').lower().strip(), (r or '').lower().strip())
+                    students = [u for u in all_users if _eff(u.get('role', '')) == 'student']
+                    total_employees = len(students)
                 print(f"[dashboard_stats] total students: {total_employees}")
                 
                 # Get today's attendance

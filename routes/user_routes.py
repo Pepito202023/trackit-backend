@@ -15,6 +15,11 @@ from services.email_service import (
     smtp_session,
     last_email_error,
 )
+from services.sms_service import (
+    validate_ph_number,
+    build_account_sms,
+    send_sms,
+)
 import os
 import uuid
 import base64
@@ -271,11 +276,48 @@ def create_user():
             except Exception:
                 pass
 
-        # Send account setup email in a background thread so the UI is not
-        # blocked waiting for SMTP (which can take up to 90 s to time out).
+        # Send the account SMS synchronously — a single Semaphore HTTP call is
+        # fast, so the response reports the real send result. The welcome email
+        # stays asynchronous because SMTP can take up to 90 s to time out.
         email_sent = False
         email_error = None
+        sms_sent = False
+        sms_error = None
         user_id = user.get('id', '')
+        mobile_number = (data.get('mobileNumber') or '').strip()
+
+        # Persist mobile number to Firestore immediately if provided
+        if mobile_number and user_id:
+            try:
+                svc.db.collection('users').document(user_id).update({'mobile_number': mobile_number})
+            except Exception as mn_err:
+                print(f"[CREATE] Could not persist mobile_number: {mn_err}")
+
+        if mobile_number:
+            if not validate_ph_number(mobile_number):
+                sms_error = 'Invalid Philippine mobile number'
+                print(f"[CREATE] SMS skipped for {user_id}: {sms_error}")
+                if user_id:
+                    try:
+                        svc.db.collection('users').document(user_id).update(
+                            {'sms_sent': False, 'sms_error': sms_error})
+                    except Exception:
+                        pass
+            else:
+                sms_message = build_account_sms(name, role, id_number, email)
+                sms_sent, sms_error = send_sms(mobile_number, sms_message)
+                if user_id:
+                    try:
+                        svc.db.collection('users').document(user_id).update({
+                            'sms_sent': sms_sent,
+                            'sms_sent_at': datetime.utcnow().isoformat() if sms_sent else None,
+                            'sms_error': sms_error if not sms_sent else None,
+                        })
+                    except Exception as fw_err:
+                        print(f"[CREATE] SMS Firestore update failed: {fw_err}")
+        else:
+            sms_error = 'No mobile number provided'
+
         if email:
             import threading
             user_payload = {**user, 'idNumber': id_number or user.get('idNumber', '')}
@@ -296,9 +338,11 @@ def create_user():
             email_error = 'User has no email address'
 
         user.pop('password', None)
-        response = {**user, 'emailSent': email_sent}
+        response = {**user, 'emailSent': email_sent, 'smsSent': sms_sent}
         if email_error:
             response['emailError'] = email_error
+        if sms_error:
+            response['smsError'] = sms_error
         return jsonify(response), 201
     return jsonify({'error': result.get('error', 'Failed to create user')}), 400
 
@@ -389,6 +433,55 @@ def resend_welcome_email(user_id):
             'Check TRACKIT_EMAIL_FROM and TRACKIT_EMAIL_PASSWORD in backend/.env, '
             'then restart the backend.'
         ),
+    }), 500
+
+
+# ─────────────────────────────────────────────
+# RESEND SMS  POST /api/users/<user_id>/resend-sms
+# ─────────────────────────────────────────────
+@user_bp.route('/<user_id>/resend-sms', methods=['POST'])
+@jwt_required()
+def resend_sms(user_id):
+    """
+    Resend the account-creation SMS for an existing user.
+    Only coordinators and chairmen can call this.
+    """
+    svc = _get_service()
+    creator_role = _current_user_role(svc)
+    if creator_role not in ('coordinator', 'chairman'):
+        return jsonify({'error': 'Permission denied'}), 403
+
+    user = svc.get_user(user_id)
+    if not user:
+        return jsonify({'error': 'User not found'}), 404
+
+    mobile_number = (user.get('mobile_number') or '').strip()
+    if not mobile_number:
+        return jsonify({'error': 'User has no mobile number on record'}), 400
+
+    name = (user.get('name') or '').strip()
+    role = (user.get('role') or 'user').strip()
+    id_number = (user.get('idNumber') or '').strip()
+    email = (user.get('email') or '').strip()
+
+    message = build_account_sms(name, role, id_number, email)
+    ok, err = send_sms(mobile_number, message)
+
+    update_fields = {
+        'sms_sent': ok,
+        'sms_sent_at': datetime.utcnow().isoformat() if ok else None,
+        'sms_error': err if not ok else None,
+    }
+    try:
+        svc.db.collection('users').document(user_id).update(update_fields)
+    except Exception as fw_err:
+        print(f"[RESEND-SMS] Firestore update failed: {fw_err}")
+
+    if ok:
+        return jsonify({'success': True, 'message': f'SMS sent to {mobile_number}'}), 200
+    return jsonify({
+        'success': False,
+        'error': err or 'Failed to send SMS. Check SEMAPHORE_API_KEY in backend/.env',
     }), 500
 
 
@@ -747,7 +840,10 @@ def import_users():
     # ── Process rows first (no email) ─────────────────────────────────────────
     # Emails are sent asynchronously after account creation so SMTP latency
     # never delays the HTTP response.
-    pending_emails = []   # list of (payload_dict, temp_pw) to send after loop
+    pending_emails = []   # list of (payload_dict, uid, addr, name) emailed after the loop
+    sms_results    = []   # per-row SMS outcome for newly created accounts
+    sms_sent_count = 0
+    sms_errors_list = []
 
     for row_num, raw_row in enumerate(rows, start=2):
         # Normalise keys
@@ -763,6 +859,8 @@ def import_users():
         role       = _effective_role(row.get('role', 'student'))
         department = row.get('department', '') or row.get('dept', '')
         company    = row.get('company', '')
+        mobile_number = (row.get('mobilenumber', '') or row.get('mobile', '')
+                         or row.get('phone', '') or row.get('mobileno', ''))
         # If caller provides a password use it; otherwise generate one for new accounts
         provided_pw = row.get('password', '')
 
@@ -813,6 +911,10 @@ def import_users():
                     update_fields['company'] = company
                 if id_number:
                     update_fields['idNumber'] = id_number
+                # Persist the mobile number on updated accounts too, but do not
+                # re-send the creation SMS — only newly created accounts get one.
+                if mobile_number:
+                    update_fields['mobile_number'] = mobile_number
 
                 # Only reset password if the row explicitly provides a new one
                 temp_pw = None
@@ -851,12 +953,14 @@ def import_users():
                 if result.get('success'):
                     new_user = result['user']
                     all_users.append(new_user)
+                    new_uid = new_user.get('id', '')
                     # Mark as requiring password change — user sets it via the
                     # emailed one-time setup link.
-                    if new_user.get('id'):
-                        svc.update_user(new_user['id'], {
-                            'mustChangePassword': True,
-                        })
+                    if new_uid:
+                        update_new = {'mustChangePassword': True}
+                        if mobile_number:
+                            update_new['mobile_number'] = mobile_number
+                        svc.update_user(new_uid, update_new)
                     payload = {
                         **new_user,
                         'email': email or new_user.get('email', ''),
@@ -866,10 +970,41 @@ def import_users():
                     }
                     if payload.get('email'):
                         print(f"[IMPORT] Row {row_num}: Queuing setup email to {payload.get('email')}")
-                        pending_emails.append((payload, new_user.get('id', ''),
+                        pending_emails.append((payload, new_uid,
                                               payload.get('email', ''), name))
                     else:
                         errors.append(f'Row {row_num} ({name}): account created but no email — setup link not sent')
+
+                    # Send the account SMS synchronously so the import result
+                    # reports the real per-row send outcome.
+                    sms_row = {'name': name, 'mobileNumber': mobile_number, 'sent': False, 'error': None}
+                    if not mobile_number:
+                        sms_row['error'] = 'No mobile number in row'
+                    elif not validate_ph_number(mobile_number):
+                        sms_row['error'] = 'Invalid Philippine mobile number'
+                    else:
+                        sms_message = build_account_sms(
+                            payload.get('name', name), payload.get('role', role),
+                            payload.get('idNumber', ''), payload.get('email', ''))
+                        sms_ok, sms_e = send_sms(mobile_number, sms_message)
+                        sms_row['sent'] = sms_ok
+                        sms_row['error'] = sms_e if not sms_ok else None
+                        if sms_ok:
+                            sms_sent_count += 1
+                        else:
+                            sms_errors_list.append({'name': name, 'error': sms_e or 'SMS send failed'})
+                        if new_uid:
+                            try:
+                                svc.db.collection('users').document(new_uid).update({
+                                    'sms_sent': sms_ok,
+                                    'sms_sent_at': datetime.utcnow().isoformat() if sms_ok else None,
+                                    'sms_error': sms_e if not sms_ok else None,
+                                })
+                            except Exception:
+                                pass
+                        print(f"[IMPORT] Row {row_num} SMS to {mobile_number}: "
+                              f"{'OK' if sms_ok else 'FAILED — ' + str(sms_e)}")
+                    sms_results.append(sms_row)
                     created += 1
                 else:
                     err_msg = result.get('error', 'Unknown error')
@@ -902,11 +1037,10 @@ def import_users():
                 except Exception as mail_err:
                     ok, err = False, str(mail_err)
                 print(f"[IMPORT] Setup email to {addr}: {'OK' if ok else 'FAILED — ' + str(err)}")
-                if uid:
-                    try:
-                        svc_ref.update_user(uid, {'_emailSent': ok, '_emailSentAt': __import__('datetime').datetime.now().isoformat()})
-                    except Exception:
-                        pass
+                try:
+                    svc_ref.update_user(uid, {'_emailSent': ok, '_emailSentAt': datetime.now().isoformat()})
+                except Exception:
+                    pass
 
     if pending_emails:
         t = threading.Thread(target=_send_all, args=(pending_emails, svc), daemon=True)
@@ -927,6 +1061,9 @@ def import_users():
         'emailsSent':   emails_sent,
         'emailsFailed': emails_failed,
         'emailError':   last_email_error() if not pending_emails else None,
+        'smsSent':      sms_sent_count,
+        'smsErrors':    sms_errors_list,
+        'smsResults':   sms_results,
     }), 200 if (created + updated) > 0 or skipped == 0 else 207
 
 
@@ -1331,5 +1468,41 @@ def delete_user_by_id_number(id_number):
             deleted += 1
         _cache_clear('all_users')
         return jsonify({'success': True, 'deleted': deleted, 'message': f'Removed {deleted} record(s) with idNumber={id_number}'}), 200
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+# ─────────────────────────────────────────────
+# FCM TOKEN  POST /api/users/fcm-token
+# ─────────────────────────────────────────────
+@user_bp.route('/fcm-token', methods=['POST'])
+@jwt_required()
+def save_fcm_token():
+    """Store a device FCM token on a user document.
+
+    Body: { "userId": "...", "token": "..." }
+    Any authenticated user may update their own token; coordinators may update any user.
+    """
+    svc = _get_service()
+    current_user_id = get_jwt_identity()
+    data = request.get_json() or {}
+
+    target_user_id = (data.get('userId') or '').strip()
+    token = (data.get('token') or '').strip()
+
+    if not target_user_id:
+        return jsonify({'error': 'userId is required'}), 400
+    if not token:
+        return jsonify({'error': 'token is required'}), 400
+
+    # Only allow users to update their own token (coordinators can update any)
+    caller = svc.get_user(current_user_id)
+    caller_role = _effective_role((caller or {}).get('role', ''))
+    if target_user_id != current_user_id and caller_role not in ('coordinator', 'chairman', 'admin'):
+        return jsonify({'error': 'Forbidden'}), 403
+
+    try:
+        svc.db.collection('users').document(target_user_id).update({'fcmToken': token})
+        return jsonify({'success': True}), 200
     except Exception as e:
         return jsonify({'error': str(e)}), 500

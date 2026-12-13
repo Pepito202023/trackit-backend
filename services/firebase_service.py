@@ -1185,13 +1185,22 @@ class FirebaseService:
         """Get dashboard statistics"""
         try:
             if self.db:
-                # Count students using the same method as GET /users?role=student
-                # (get_all_users normalizes roles, so this is more reliable than a raw where query)
-                all_users = self.get_all_users()
-                ROLE_ALIASES = {'admin': 'coordinator', 'employee': 'adviser'}
-                def _eff(r): return ROLE_ALIASES.get((r or '').lower().strip(), (r or '').lower().strip())
-                students = [u for u in all_users if _eff(u.get('role', '')) == 'student']
-                total_employees = len(students)
+                # Count students/interns from the users collection (role='student'),
+                # NOT from the employees collection (demo seed data).
+                total_employees = 0
+                try:
+                    student_docs = self.db.collection('users').where('role', '==', 'student').get()
+                    total_employees = len(list(student_docs))
+                except Exception as e:
+                    print(f"[dashboard_stats] student role query failed: {e}")
+                if total_employees == 0:
+                    # Fallback: get_all_users normalizes legacy roles
+                    # (admin→coordinator, employee→adviser), so this still counts
+                    # students when role values are cased/aliased differently.
+                    total_employees = len([
+                        u for u in self.get_all_users()
+                        if self._effective_role(u.get('role', '')) == 'student'
+                    ])
                 print(f"[dashboard_stats] total students: {total_employees}")
                 
                 # Get today's attendance
@@ -1239,8 +1248,13 @@ class FirebaseService:
                     }
                 }
             else:
-                # Fallback to demo data
-                total_employees = len(self.employees_db)
+                # Fallback to demo data — still count students from users,
+                # mirroring the Firestore path (role-normalized).
+                students = [
+                    u for u in self.users_db.values()
+                    if self._effective_role(u.get('role', '')) == 'student'
+                ]
+                total_employees = len(students) or len(self.employees_db)
                 present_today = 5
                 absent_today = total_employees - present_today
                 late_arrivals = 2

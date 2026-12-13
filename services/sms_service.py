@@ -84,9 +84,14 @@ def send_sms(to: str, message: str):
     api_token, sender_id = _get_sms_config()
 
     if not api_token:
-        msg = 'SMS not configured — set PHILSMS_API_TOKEN in backend/.env'
-        _set_sms_error(msg)
-        return False, msg
+        # Simulate mode — no API token set, log the message instead of sending.
+        # Useful for demos and testing without a real SMS provider.
+        # To send real SMS, set PHILSMS_API_TOKEN in backend/.env or Render environment.
+        normalized = normalize_ph_number(to)
+        print(f"[SMS] [SIMULATE] To: {normalized}")
+        print(f"[SMS] [SIMULATE] Message:\n{message}")
+        _last_sms_error = None
+        return True, None
 
     normalized = normalize_ph_number(to)
 

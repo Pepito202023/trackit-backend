@@ -55,16 +55,16 @@ class TestBuildAccountSms(unittest.TestCase):
 class TestSendSms(unittest.TestCase):
 
     def test_send_sms_not_configured(self):
-        """With no API token set, send_sms returns (False, ...) without network call."""
+        """With no API token set, send_sms uses simulate mode and returns (True, None)."""
         with patch('services.sms_service._ensure_dotenv'):
             old = os.environ.pop('PHILSMS_API_TOKEN', None)
             os.environ['PHILSMS_API_TOKEN'] = ''
             try:
                 with patch('requests.post') as mock_post:
                     ok, err = send_sms('09171234567', 'test')
-                    self.assertFalse(ok)
-                    self.assertIsNotNone(err)
-                    mock_post.assert_not_called()
+                    self.assertTrue(ok)   # simulate mode succeeds
+                    self.assertIsNone(err)
+                    mock_post.assert_not_called()  # no real HTTP call
             finally:
                 if old is not None:
                     os.environ['PHILSMS_API_TOKEN'] = old

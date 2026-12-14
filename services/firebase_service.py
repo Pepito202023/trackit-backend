@@ -49,6 +49,41 @@ import firebase_admin
 from firebase_admin import credentials, firestore, auth
 from firebase_admin.exceptions import FirebaseError
 
+# Google API core exceptions (for 429 / RESOURCE_EXHAUSTED detection)
+try:
+    from google.api_core import exceptions as _gac_exc
+    _RESOURCE_EXHAUSTED_EXC = _gac_exc.ResourceExhausted
+except ImportError:
+    _RESOURCE_EXHAUSTED_EXC = None
+
+
+def _firestore_call(fn, max_attempts: int = 4, base_delay: float = 1.0):
+    """Call *fn()* with exponential backoff on Firestore 429 / quota errors.
+
+    Retries up to *max_attempts* times when Firestore returns
+    ResourceExhausted / 429.  Other exceptions are re-raised immediately.
+    After all attempts are exhausted the last exception propagates.
+    """
+    import time as _time
+    last_exc = None
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except Exception as exc:
+            exc_str = str(exc)
+            is_quota = (
+                (_RESOURCE_EXHAUSTED_EXC is not None and isinstance(exc, _RESOURCE_EXHAUSTED_EXC))
+                or any(tok in exc_str for tok in ('429', 'quota', 'Quota', 'RESOURCE_EXHAUSTED'))
+            )
+            if not is_quota:
+                raise
+            last_exc = exc
+            delay = min(base_delay * (2 ** attempt), 30.0)
+            print(f"[WARN] Firestore quota error (attempt {attempt + 1}/{max_attempts}), "
+                  f"retrying in {delay:.1f}s: {exc_str[:120]}")
+            _time.sleep(delay)
+    raise last_exc
+
 # Default Storage bucket — override via FIREBASE_STORAGE_BUCKET env var
 _DEFAULT_STORAGE_BUCKET = os.environ.get(
     'FIREBASE_STORAGE_BUCKET', 'trackit-system-3fcdd.firebasestorage.app'
@@ -61,14 +96,20 @@ PH_TZ = timezone(timedelta(hours=8))
 class FirebaseService:
     """Firebase service for database operations using Firestore"""
     
+    # Class-level flag: once demo-init has been confirmed in this process we
+    # never issue the meta-document read again.
+    _demo_check_done: bool = False
+
     def __init__(self):
         """Initialize Firebase connection"""
         self.db = None
-        # Settings TTL cache (Fix 1)
+        # Settings TTL cache — 5-minute TTL reduces Firestore reads per request
         self._settings_cache = None
         self._settings_cache_ts = 0.0
-        self._SETTINGS_CACHE_TTL = 60  # seconds
+        self._SETTINGS_CACHE_TTL = 300  # seconds (5 minutes)
         self._initialize_firebase()
+        # Pre-warm the settings cache so the first real request hits memory, not Firestore
+        self._prewarm_settings_cache()
     
     def _initialize_firebase(self):
         """Initialize Firebase Admin SDK"""
@@ -112,6 +153,14 @@ class FirebaseService:
             self.db = None
             self._init_in_memory_storage()
     
+    def _prewarm_settings_cache(self):
+        """Silently fetch settings at startup so the cache is warm before requests arrive."""
+        try:
+            self.get_settings()
+            print("[OK] Settings cache pre-warmed")
+        except Exception as e:
+            print(f"[WARN] Settings pre-warm failed: {e}")
+
     def _find_service_account_key(self) -> Optional[str]:
         """Find Firebase service account key file"""
         possible_paths = [
@@ -178,13 +227,40 @@ class FirebaseService:
             print(f"[WARNING] Could not save users file: {e}")
     
     def _init_demo_data_if_needed(self):
-        """Initialize demo data if Firestore collections are empty"""
+        """Initialize demo data if Firestore collections are empty.
+
+        Uses a two-level guard to avoid redundant Firestore reads:
+        1. Class-level ``_demo_check_done`` flag — skips the check entirely once
+           confirmed per process lifetime.
+        2. ``settings/app_meta.demoInitialized`` Firestore flag — prevents
+           re-initialisation on a fresh process restart against an already-seeded
+           project.
+        """
+        if FirebaseService._demo_check_done:
+            return
         try:
-            # Check if users collection exists and has data
-            users_ref = self.db.collection('users').limit(1).get()
-            if not list(users_ref):
+            # Level 1: check the meta flag before touching the users collection
+            meta_ref = self.db.collection('settings').document('app_meta')
+            meta_doc = _firestore_call(lambda: meta_ref.get())
+            if meta_doc.exists and meta_doc.to_dict().get('demoInitialized'):
+                print("[INFO] Demo data already initialised (app_meta flag set) — skipping")
+                FirebaseService._demo_check_done = True
+                return
+
+            # Level 2: check if users collection has any document
+            users_ref = _firestore_call(lambda: list(self.db.collection('users').limit(1).get()))
+            if not users_ref:
                 print("[INFO] Initializing demo data in Firestore...")
                 self._init_firestore_demo_data()
+                # Write the one-shot flag so future restarts skip this entirely
+                try:
+                    meta_ref.set({
+                        'demoInitialized': True,
+                        'demoInitAt': datetime.now(timezone.utc).isoformat(),
+                    }, merge=True)
+                except Exception as flag_err:
+                    print(f"[WARN] Could not write demoInitialized flag: {flag_err}")
+            FirebaseService._demo_check_done = True
         except Exception as e:
             print(f"[WARNING] Could not check/init demo data: {e}")
     
@@ -460,7 +536,9 @@ class FirebaseService:
         if not uid or not self.db:
             return None
         try:
-            for doc in self.db.collection('users').where('firebaseUid', '==', uid).limit(1).stream():
+            for doc in _firestore_call(
+                lambda: list(self.db.collection('users').where('firebaseUid', '==', uid).limit(1).stream())
+            ):
                 user_data = doc.to_dict()
                 user_data['id'] = doc.id
                 return self._normalize_user_role(user_data)
@@ -573,24 +651,32 @@ class FirebaseService:
         except Exception as e:
             err_str = str(e)
             print(f"Error verifying user: {e}")
-            # Firestore quota exceeded (429) — retry once with a direct email query
-            if '429' in err_str or 'Quota' in err_str or 'quota' in err_str:
-                import time as _time
-                _time.sleep(2)
+            # Firestore quota exceeded (429) — retry with exponential backoff
+            if '429' in err_str or 'Quota' in err_str or 'quota' in err_str or 'RESOURCE_EXHAUSTED' in err_str:
                 try:
                     if self.db:
                         lowered = (email or '').strip().lower()
                         seen_ids = set()
-                        for variant in {v for v in ((email or '').strip(), lowered) if v}:
-                            for user_doc in self.db.collection('users').where('email', '==', variant).stream():
-                                if user_doc.id in seen_ids:
-                                    continue
-                                seen_ids.add(user_doc.id)
-                                user_data = user_doc.to_dict()
-                                user_data['id'] = user_doc.id
-                                user_data = self._normalize_user_role(user_data, user_doc.reference)
-                                if self._password_matches(user_data, password):
-                                    return {'success': True, 'user': user_data}
+                        matched = []
+
+                        def _retry_query():
+                            results = []
+                            for variant in {v for v in ((email or '').strip(), lowered) if v}:
+                                for user_doc in self.db.collection('users').where('email', '==', variant).stream():
+                                    if user_doc.id not in seen_ids:
+                                        seen_ids.add(user_doc.id)
+                                        results.append(user_doc)
+                            return results
+
+                        docs = _firestore_call(_retry_query)
+                        for user_doc in docs:
+                            user_data = user_doc.to_dict()
+                            user_data['id'] = user_doc.id
+                            user_data = self._normalize_user_role(user_data, user_doc.reference)
+                            if self._password_matches(user_data, password):
+                                matched.append(user_data)
+                        if matched:
+                            return {'success': True, 'user': matched[0]}
                         return {'success': False, 'error': 'Incorrect password. Please try again.'}
                 except Exception as e2:
                     print(f"Retry also failed: {e2}")
@@ -872,7 +958,7 @@ class FirebaseService:
         try:
             if self.db:
                 users = []
-                for doc in self.db.collection('users').get():
+                for doc in _firestore_call(lambda: list(self.db.collection('users').get())):
                     u = doc.to_dict()
                     u['id'] = doc.id
                     u.pop('password', None)  # never expose password
@@ -3012,6 +3098,8 @@ class FirebaseService:
 
         Results are cached in-process for _SETTINGS_CACHE_TTL seconds to avoid
         a Firestore read on every call (Fix 1 — TTL cache).
+        On error, returns the stale cache (if available) before falling back to
+        DEFAULT_SETTINGS — this prevents a 429 cascade during cold starts.
         """
         import time as _time
         try:
@@ -3020,7 +3108,9 @@ class FirebaseService:
                 if (self._settings_cache is not None and
                         now - self._settings_cache_ts < self._SETTINGS_CACHE_TTL):
                     return self._settings_cache
-                settings_doc = self.db.collection('settings').document('general').get()
+                settings_doc = _firestore_call(
+                    lambda: self.db.collection('settings').document('general').get()
+                )
                 stored = settings_doc.to_dict() if settings_doc.exists else {}
                 # Merge defaults so OJT keys are always present
                 merged = {**self.DEFAULT_SETTINGS, **stored}
@@ -3031,6 +3121,9 @@ class FirebaseService:
                 return {**self.DEFAULT_SETTINGS, **self.settings_db}
         except Exception as e:
             print(f"Error getting settings: {e}")
+            # Return stale cache if available rather than bare defaults
+            if self._settings_cache is not None:
+                return self._settings_cache
             return dict(self.DEFAULT_SETTINGS)
     
     def update_settings(self, settings: Dict) -> Dict:

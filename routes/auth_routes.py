@@ -130,6 +130,17 @@ def _firebase_password_sign_in(email: str, password: str) -> dict:
 @auth_bp.route('/login', methods=['POST'])
 def login():
     """User login endpoint"""
+    # Outer catch-all: guarantee a JSON response even on unhandled exceptions
+    try:
+        return _login_inner()
+    except Exception as _outer_exc:
+        import traceback
+        print(f"[ERROR] Unhandled exception in /login: {_outer_exc}\n{traceback.format_exc()}")
+        return jsonify({'error': 'Login service temporarily unavailable. Please try again in a moment.'}), 503
+
+
+def _login_inner():
+    """Implementation of the login endpoint (called by login() with an outer guard)."""
     svc = _get_service()
     data = request.get_json()
 
@@ -150,13 +161,28 @@ def login():
         # ── Firebase Auth first (official web auth) ──────────────────────────
         fb = _firebase_password_sign_in(email.lower(), password)
         if fb.get('uid'):
-            user = svc.find_user_by_firebase_uid(fb['uid'])
-            if not user:
-                # Profile may predate firebaseUid — fall back to email lookup.
-                matches = svc.find_users_by_email(email)
-                user = matches[0] if matches else None
+            # Decouple Firestore profile retrieval from Firebase Auth: a Firestore
+            # failure must not block token validation.
+            _profile_quota_error = False
+            try:
+                user = svc.find_user_by_firebase_uid(fb['uid'])
+                if not user:
+                    # Profile may predate firebaseUid — fall back to email lookup.
+                    matches = svc.find_users_by_email(email)
+                    user = matches[0] if matches else None
+            except Exception as _profile_err:
+                _err_str = str(_profile_err)
+                print(f"[LOGIN] Firestore profile lookup failed: {_profile_err}")
+                user = None
+                if any(tok in _err_str for tok in ('429', 'quota', 'Quota', 'RESOURCE_EXHAUSTED')):
+                    _profile_quota_error = True
+
             if user:
                 result = {'success': True, 'user': user}
+            elif _profile_quota_error:
+                return jsonify({
+                    'error': 'Service temporarily busy due to high load. Please try again in 30 seconds.'
+                }), 503
             else:
                 return jsonify({
                     'error': 'Your account was authenticated but has no Track-IT '
@@ -496,7 +522,21 @@ GOOGLE_ALLOWED_ROLES = {'coordinator', 'adviser', 'supervisor', 'chairman'}
 
 
 @auth_bp.route('/google-login', methods=['POST'])
+@auth_bp.route('/google-login', methods=['POST'])
 def google_login():
+    """
+    Web-panel Google Sign-In for authorised staff roles.
+    """
+    # Outer catch-all: guarantee a JSON response even on unhandled exceptions
+    try:
+        return _google_login_inner()
+    except Exception as _outer_exc:
+        import traceback
+        print(f"[ERROR] Unhandled exception in /google-login: {_outer_exc}\n{traceback.format_exc()}")
+        return jsonify({'error': 'Login service temporarily unavailable. Please try again in a moment.'}), 503
+
+
+def _google_login_inner():
     """
     Web-panel Google Sign-In for authorised staff roles.
 
@@ -506,16 +546,6 @@ def google_login():
       3. We verify the token with Google's tokeninfo endpoint (audience check).
       4. We look up the verified Google email in Firestore.
       5. We confirm the matched account has a web-panel role (coordinator,
-         adviser, supervisor, or chairman).  Students are not allowed.
-      6. On success, return a TrackIt JWT containing the user's actual role so
-         the frontend can redirect to the correct dashboard.
-
-    Security:
-      - The Google ID token is verified server-side via Google's tokeninfo API.
-      - The audience claim is validated against GOOGLE_CLIENT_ID so tokens from
-        other apps cannot be replayed here.
-      - Only pre-registered email addresses that exist in Firestore are accepted.
-      - The role stored in Firestore is authoritative — we never trust the client.
       - The previous localStorage session is cleared by the frontend before this
         call, preventing stale account data from leaking across logins.
 

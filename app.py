@@ -193,6 +193,9 @@ def public_config():
             public_url = f.read().strip()
     if not public_url:
         try:
+            # get_settings() uses a 5-minute in-memory cache; on cache-miss it
+            # calls Firestore.  The except fallback below ensures this endpoint
+            # always returns 200 even when Firestore is temporarily unavailable.
             public_url = (firebase_service.get_settings() or {}).get(
                 'publicApiBaseUrl', ''
             )
@@ -209,6 +212,9 @@ def public_config():
 def institution_branding():
     """Return public-safe institution branding fields for the login/register page."""
     try:
+        # get_settings() uses a 5-minute in-memory cache (pre-warmed at startup).
+        # The except block is intentional: if Firestore is unavailable the page
+        # still loads with defaults rather than returning an error.
         s = firebase_service.get_settings() or {}
     except Exception:
         s = {}

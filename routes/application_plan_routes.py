@@ -144,6 +144,17 @@ def create_application_plan():
             result_plan = assign_result['plan']
             result_plan['autoMatched'] = True
             result_plan['matchedHte'] = assign_result.get('hte')
+            # Notify student of HTE assignment (fire-and-forget)
+            try:
+                import threading as _ar_t
+                from services.notification_service import notify_hte_assigned as _n_hte, get_user_fcm_token as _g_tok
+                _ar_sid = result_plan.get('studentId') or ''
+                _ar_hname = result_plan.get('assignedHteName') or ''
+                if _ar_sid and _ar_hname:
+                    _ar_tok = _g_tok(_ar_sid)
+                    _ar_t.Thread(target=_n_hte, args=(_ar_tok, _ar_hname), daemon=True).start()
+            except Exception as _ar_fcm_e:
+                print(f'[AUTO-ASSIGN] FCM notify error (non-fatal): {_ar_fcm_e}')
             return jsonify(result_plan), 200
         merged['autoMatched'] = False
         merged['matchNote'] = assign_result.get(
@@ -190,6 +201,17 @@ def create_application_plan():
         created_plan = assign_result['plan']
         created_plan['autoMatched'] = True
         created_plan['matchedHte'] = assign_result.get('hte')
+        # Notify student of HTE assignment (fire-and-forget)
+        try:
+            import threading as _cp_t
+            from services.notification_service import notify_hte_assigned as _n_hte_cp, get_user_fcm_token as _g_tok_cp
+            _cp_sid = created_plan.get('studentId') or ''
+            _cp_hname = created_plan.get('assignedHteName') or ''
+            if _cp_sid and _cp_hname:
+                _cp_tok = _g_tok_cp(_cp_sid)
+                _cp_t.Thread(target=_n_hte_cp, args=(_cp_tok, _cp_hname), daemon=True).start()
+        except Exception as _cp_fcm_e:
+            print(f'[AUTO-ASSIGN] FCM notify error (non-fatal): {_cp_fcm_e}')
     else:
         created_plan['autoMatched'] = False
         created_plan['matchNote'] = assign_result.get(
@@ -266,6 +288,17 @@ def update_application_plan(plan_id):
             updated_plan = assign_result['plan']
             updated_plan['autoMatched'] = True
             updated_plan['matchedHte'] = assign_result.get('hte')
+            # Notify student of HTE assignment (fire-and-forget)
+            try:
+                import threading as _up_t
+                from services.notification_service import notify_hte_assigned as _n_hte_up, get_user_fcm_token as _g_tok_up
+                _up_sid = updated_plan.get('studentId') or ''
+                _up_hname = updated_plan.get('assignedHteName') or ''
+                if _up_sid and _up_hname:
+                    _up_tok = _g_tok_up(_up_sid)
+                    _up_t.Thread(target=_n_hte_up, args=(_up_tok, _up_hname), daemon=True).start()
+            except Exception as _up_fcm_e:
+                print(f'[AUTO-ASSIGN] FCM notify error (non-fatal): {_up_fcm_e}')
         else:
             updated_plan['autoMatched'] = False
             updated_plan['matchNote'] = assign_result.get(
@@ -345,6 +378,23 @@ def manual_assign(plan_id):
     if note:
         svc.update_application_plan(plan_id, {'reviewNote': note})
         result['plan']['reviewNote'] = note
+
+    # Fire-and-forget FCM notification to the student
+    try:
+        import threading as _ap_threading
+        from services.notification_service import notify_hte_assigned as _notify_hte
+        _ap_student_id = plan.get('studentId') or ''
+        _ap_hte_name = result['plan'].get('assignedHteName') or hte_id
+        if _ap_student_id:
+            from services.notification_service import get_user_fcm_token as _get_token
+            _ap_token = _get_token(_ap_student_id)
+            _ap_threading.Thread(
+                target=_notify_hte,
+                args=(_ap_token, _ap_hte_name),
+                daemon=True,
+            ).start()
+    except Exception as _ap_fcm_err:
+        print(f'[ASSIGN] FCM notify error (non-fatal): {_ap_fcm_err}')
 
     return jsonify(result['plan']), 200
 

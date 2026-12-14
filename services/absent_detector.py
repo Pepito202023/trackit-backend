@@ -203,6 +203,20 @@ class AbsentDetectorService:
                 if not create_absent_record(uid, today_str, 'morning', svc):
                     continue
                 created += 1
+                # Notify coordinator and adviser (fire-and-forget)
+                try:
+                    import threading as _ab_t
+                    from services.notification_service import notify_absent as _n_absent
+                    _ab_name = student.get('name') or uid
+                    _ab_coord = student.get('coordinatorId') or ''
+                    _ab_adv = student.get('adviserId') or ''
+                    _ab_t.Thread(
+                        target=_n_absent,
+                        args=(uid, _ab_name, today_str, _ab_coord, _ab_adv),
+                        daemon=True,
+                    ).start()
+                except Exception as _ab_fcm_e:
+                    logger.warning(f'[AbsentDetector] FCM notify error (non-fatal): {_ab_fcm_e}')
             except Exception as e:
                 logger.warning(f'[AbsentDetector] morning: error for {uid}: {e}')
         logger.info(f'[AbsentDetector] Morning check complete — created {created} absent records')
@@ -225,6 +239,20 @@ class AbsentDetectorService:
                 if not create_absent_record(uid, today_str, 'afternoon', svc):
                     continue
                 created += 1
+                # Notify coordinator and adviser (fire-and-forget)
+                try:
+                    import threading as _ab2_t
+                    from services.notification_service import notify_absent as _n_absent2
+                    _ab2_name = student.get('name') or uid
+                    _ab2_coord = student.get('coordinatorId') or ''
+                    _ab2_adv = student.get('adviserId') or ''
+                    _ab2_t.Thread(
+                        target=_n_absent2,
+                        args=(uid, _ab2_name, today_str, _ab2_coord, _ab2_adv),
+                        daemon=True,
+                    ).start()
+                except Exception as _ab2_fcm_e:
+                    logger.warning(f'[AbsentDetector] FCM notify error (non-fatal): {_ab2_fcm_e}')
             except Exception as e:
                 logger.warning(f'[AbsentDetector] afternoon: error for {uid}: {e}')
         logger.info(f'[AbsentDetector] Afternoon check complete — created {created} absent records')

@@ -10,10 +10,127 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# USTP Oroquieta City Campus (Brgy. Mobod)
+CAMPUS_LAT = 8.49831
+CAMPUS_LNG = 123.78678
+CAMPUS_RADIUS_METERS = 500.0
+
+
 class LocationService:
     """Service for reverse geocoding and location operations"""
     
     _geocoder = None
+
+    @staticmethod
+    def parse_coordinate(value):
+        if value is None:
+            return None
+        if hasattr(value, 'latitude') and hasattr(value, 'longitude'):
+            try:
+                return float(value.latitude)
+            except (TypeError, ValueError):
+                return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            try:
+                return float(text)
+            except ValueError:
+                return None
+        if isinstance(value, dict):
+            return LocationService.parse_coordinate(
+                value.get('latitude')
+                or value.get('_latitude')
+                or value.get('lat')
+                or value.get('y')
+            )
+        return None
+
+    @classmethod
+    def extract_hte_coordinates(cls, company):
+        if not company:
+            return None, None
+        lat = cls.parse_coordinate(
+            company.get('latitude', company.get('lat', company.get('geoLat')))
+        )
+        lng = cls.parse_coordinate(
+            company.get('longitude', company.get('lng', company.get('lon', company.get('geoLng'))))
+        )
+        if lat is not None and lng is not None:
+            return lat, lng
+        nested = (
+            company.get('geo')
+            or company.get('geopoint')
+            or company.get('geoPoint')
+            or company.get('coordinates')
+            or company.get('gps')
+            or company.get('location')
+        )
+        if nested is not None and hasattr(nested, 'latitude') and hasattr(nested, 'longitude'):
+            try:
+                return float(nested.latitude), float(nested.longitude)
+            except (TypeError, ValueError):
+                pass
+        if isinstance(nested, dict):
+            nlat = cls.parse_coordinate(
+                nested.get('latitude') or nested.get('_latitude') or nested.get('lat')
+            )
+            nlng = cls.parse_coordinate(
+                nested.get('longitude') or nested.get('_longitude') or nested.get('lng') or nested.get('lon')
+            )
+            if nlat is not None and nlng is not None:
+                return nlat, nlng
+        if isinstance(nested, str) and ',' in nested:
+            parts = nested.split(',', 1)
+            try:
+                return float(parts[0].strip()), float(parts[1].strip())
+            except ValueError:
+                pass
+        return None, None
+
+    @staticmethod
+    def looks_like_ustp_oroquieta_campus(name=None, address=None):
+        text = f'{name or ""} {address or ""}'.lower()
+        if not text.strip():
+            return False
+        mentions_campus = (
+            'ustp' in text
+            or 'university of science' in text
+            or 'oroquieta city campus' in text
+        )
+        mentions_place = (
+            'oroquieta' in text
+            or 'mobod' in text
+            or 'canubay' in text
+            or 'misamis occidental' in text
+        )
+        return (mentions_campus and mentions_place) or (
+            'oroquieta' in text and 'campus' in text
+        )
+
+    @classmethod
+    def is_near_ustp_oroquieta_campus(cls, lat, lng):
+        return cls.is_within_radius(
+            float(lat), float(lng), CAMPUS_LAT, CAMPUS_LNG,
+            radius_meters=CAMPUS_RADIUS_METERS,
+        )
+
+    @classmethod
+    def geocode_address(cls, address, timeout=8):
+        query = (address or '').strip()
+        if not query:
+            return None, None
+        try:
+            geocoder = cls._get_geocoder()
+            location = geocoder.geocode(query, timeout=timeout)
+            if location:
+                return float(location.latitude), float(location.longitude)
+        except Exception as e:
+            logger.warning(f'Forward geocode failed for {query!r}: {e}')
+        return None, None
     
     @classmethod
     def _get_geocoder(cls):

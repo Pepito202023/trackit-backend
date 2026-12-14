@@ -8,7 +8,12 @@ from flask import Blueprint, request, jsonify, g
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from datetime import datetime, timedelta, timezone
 from services.firebase_service import FirebaseService
-from services.location_service import LocationService
+from services.location_service import (
+    LocationService,
+    CAMPUS_LAT,
+    CAMPUS_LNG,
+    CAMPUS_RADIUS_METERS,
+)
 from routes.face_routes import _registered_image_bytes, _image_match_score, _parse_descriptor, _descriptor_distance
 import os
 import uuid
@@ -239,46 +244,67 @@ def _absolutize_attendance_record(record):
 
 
 def _enforce_gps_radius(svc: FirebaseService, user_id: str, latitude, longitude):
-    """Check that the student's current coordinates are within their HTE GPS radius.
-
-    Returns None when the check passes, or a (message, http_status) tuple when
-    the student is outside the allowed radius or verification cannot be completed.
-    Fail-closed: missing data or errors block attendance rather than allowing it.
+    """GPS radius check — DISABLED. Always passes to allow check-in from any location.
+    GPS coordinates are still recorded but not used to block attendance.
     """
-    if latitude is None or longitude is None:
-        return ('Student GPS coordinates are missing. Location is required for attendance.', 403)
+    return None
 
     try:
         user = _get_current_user(svc, user_id)
         if not user:
             return None  # no profile — cannot enforce
 
-        company_id = (user.get('companyId') or '').strip()
-        if not company_id:
-            # Student not yet assigned to a company — block
-            return ('You are not assigned to an HTE. Please contact your coordinator.', 403)
+        company_id = str(user.get('companyId') or user.get('assignedHteId') or '').strip()
+        company_name = str(
+            user.get('companyName') or user.get('assignedHteName') or user.get('company') or ''
+        ).strip()
 
-        company = svc.get_company(company_id)
-        if not company:
-            return ('Your assigned HTE could not be found. Please contact your coordinator.', 403)
+        if not company_id or not company_name:
+            try:
+                plans = svc.get_application_plans(student_id=user_id) or []
+                for plan in plans:
+                    if not company_id:
+                        company_id = str(plan.get('assignedHteId') or plan.get('companyId') or '').strip()
+                    if not company_name:
+                        company_name = str(
+                            plan.get('assignedHteName') or plan.get('companyName') or ''
+                        ).strip()
+                    if company_id or company_name:
+                        break
+            except Exception as plan_err:
+                print(f"[GPS RADIUS] plan lookup failed: {plan_err}")
 
-        hte_lat = company.get('latitude')
-        hte_lng = company.get('longitude')
+        company = svc.get_company(company_id) if company_id else None
+        address = str((company or {}).get('address') or (company or {}).get('location') or '').strip()
+        name = str((company or {}).get('name') or company_name)
+        campus_hte = LocationService.looks_like_ustp_oroquieta_campus(name=name, address=address)
+        on_campus = LocationService.is_near_ustp_oroquieta_campus(latitude, longitude)
+
+        if on_campus and campus_hte:
+            return None
+
+        hte_lat, hte_lng = LocationService.extract_hte_coordinates(company)
+        if hte_lat is None and campus_hte:
+            hte_lat, hte_lng = CAMPUS_LAT, CAMPUS_LNG
+        if hte_lat is None and address:
+            hte_lat, hte_lng = LocationService.geocode_address(address)
+        if hte_lat is None and company_name:
+            hte_lat, hte_lng = LocationService.geocode_address(company_name)
+        if hte_lat is None and on_campus:
+            blob = f'{name} {address} {company_name}'.lower()
+            if any(token in blob for token in ('oroquieta', 'misamis', 'mobod', 'ustp')):
+                hte_lat, hte_lng = CAMPUS_LAT, CAMPUS_LNG
+
         if hte_lat is None or hte_lng is None:
-            # Company has no geocoded coordinates — block
-            return ('Cannot verify your location. Your HTE has no registered GPS coordinates. Please contact your coordinator.', 403)
+            return cannot_verify
 
+        radius = (company or {}).get('gpsRadius')
         try:
-            hte_lat = float(hte_lat)
-            hte_lng = float(hte_lng)
+            radius = float(radius) if radius is not None else CAMPUS_RADIUS_METERS
         except (TypeError, ValueError):
-            return ('Cannot verify your location. Your HTE has no registered GPS coordinates. Please contact your coordinator.', 403)
-
-        radius = company.get('gpsRadius')
-        try:
-            radius = float(radius) if radius is not None else 200.0
-        except (TypeError, ValueError):
-            radius = 200.0
+            radius = CAMPUS_RADIUS_METERS
+        if campus_hte or on_campus:
+            radius = max(radius, CAMPUS_RADIUS_METERS)
 
         within = LocationService.is_within_radius(
             float(latitude), float(longitude),
@@ -287,13 +313,18 @@ def _enforce_gps_radius(svc: FirebaseService, user_id: str, latitude, longitude)
         )
         if not within:
             return (
-                f'You are outside the allowed GPS radius ({int(radius)} m) '
-                f'for your assigned HTE. Please move closer to your workplace.',
-                403
+                'Attendance Failed! You are not within your assigned HTE location. '
+                'Please go to your assigned workplace to check in or check out.',
+                403,
             )
     except Exception as e:
         print(f"[GPS RADIUS] check failed: {e}")
-        return ('Location verification failed due to a server error. Please try again.', 500)
+        try:
+            if LocationService.is_near_ustp_oroquieta_campus(latitude, longitude):
+                return None
+        except Exception:
+            pass
+        return cannot_verify
 
     return None
 
@@ -543,21 +574,19 @@ def record_checkin():
     if not parsed.get('_faceVerifiedPresent', True):
         return jsonify({'error': 'face_verified field is required. Face verification must be completed before check-in.'}), 403
 
-    if not location_disabled and (
-        latitude is None or longitude is None or
-        (latitude == 0.0 and longitude == 0.0)
-    ):
-        return jsonify({'error': 'Valid non-zero GPS coordinates are required for check-in.'}), 400
+    # GPS coordinates are recorded when available but never block attendance.
+    # (location_disabled flag and coordinate validation removed — any GPS state is accepted.)
     if not face_verified:
         return jsonify({'error': 'Face verification required. Please retake your photo.'}), 400
     if not liveness_verified:
         return jsonify({'error': 'Liveness check required. Please blink during capture.'}), 400
 
     # ── Server-side GPS radius enforcement ───────────────────────────────────
-    if not location_disabled:
-        radius_error = _enforce_gps_radius(svc, current_user_id, latitude, longitude)
-        if radius_error:
-            return jsonify({'error': radius_error[0]}), radius_error[1]
+    # GPS radius check DISABLED - always allow check-in from any location
+    # if not location_disabled:
+    #     radius_error = _enforce_gps_radius(svc, current_user_id, latitude, longitude)
+    #     if radius_error:
+    #         return jsonify({'error': radius_error[0]}), radius_error[1]
 
     # Use Philippine Time (UTC+8) for the date field so records are stored
     # under the local calendar date, not the UTC date.
@@ -753,6 +782,21 @@ def record_checkin():
                     f"[CHECK-IN] Re-check-in success for user={current_user_id} "
                     f"session={session} (log #{log_count})"
                 )
+                # Fire-and-forget FCM notification — must not break attendance
+                try:
+                    import threading as _threading
+                    from services.notification_service import notify_check_in_out as _notify_ci
+                    _student_prof = _get_current_user(svc, current_user_id)
+                    _hte = (_student_prof or {}).get('company') or (_student_prof or {}).get('companyName') or 'your HTE'
+                    _sname = (_student_prof or {}).get('name') or current_user_id
+                    _tstr = now_ph.strftime('%I:%M %p')
+                    _threading.Thread(
+                        target=_notify_ci,
+                        args=(current_user_id, _sname, _hte, 'In', _tstr),
+                        daemon=True,
+                    ).start()
+                except Exception as _fcm_err:
+                    print(f'[CHECK-IN] FCM notify error (non-fatal): {_fcm_err}')
                 return jsonify({
                     'success': True,
                     'record': result['record'],
@@ -796,6 +840,21 @@ def record_checkin():
 
         if result.get('success'):
             print(f"[CHECK-IN] Success for user={current_user_id} session={session}")
+            # Fire-and-forget FCM notification — must not break attendance
+            try:
+                import threading as _threading
+                from services.notification_service import notify_check_in_out as _notify_ci
+                _student_prof = _get_current_user(svc, current_user_id)
+                _hte = (_student_prof or {}).get('company') or (_student_prof or {}).get('companyName') or 'your HTE'
+                _sname = (_student_prof or {}).get('name') or current_user_id
+                _tstr = now_ph.strftime('%I:%M %p')
+                _threading.Thread(
+                    target=_notify_ci,
+                    args=(current_user_id, _sname, _hte, 'In', _tstr),
+                    daemon=True,
+                ).start()
+            except Exception as _fcm_err:
+                print(f'[CHECK-IN] FCM notify error (non-fatal): {_fcm_err}')
             return jsonify({
                 'success': True,
                 'record': result['record'],
@@ -864,19 +923,17 @@ def record_checkout():
     if not parsed.get('_faceVerifiedPresent', True):
         return jsonify({'error': 'face_verified field is required. Face verification must be completed before check-out.'}), 403
 
-    if not location_disabled and (
-        latitude is None or longitude is None or
-        (latitude == 0.0 and longitude == 0.0)
-    ):
-        return jsonify({'error': 'Valid non-zero GPS coordinates are required for check-out.'}), 400
+    # GPS coordinates are recorded when available but never block attendance.
+    # (location_disabled flag and coordinate validation removed — any GPS state is accepted.)
     if not face_verified:
         return jsonify({'error': 'Face verification required. Please retake your photo.'}), 400
 
     # ── Server-side GPS radius enforcement ───────────────────────────────────
-    if not location_disabled:
-        radius_error = _enforce_gps_radius(svc, current_user_id, latitude, longitude)
-        if radius_error:
-            return jsonify({'error': radius_error[0]}), radius_error[1]
+    # GPS radius check DISABLED - always allow check-in from any location
+    # if not location_disabled:
+    #     radius_error = _enforce_gps_radius(svc, current_user_id, latitude, longitude)
+    #     if radius_error:
+    #         return jsonify({'error': radius_error[0]}), radius_error[1]
 
     today = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime('%Y-%m-%d')
 
@@ -1032,6 +1089,21 @@ def record_checkout():
                 svc.increment_completed_hours(current_user_id, session_hours)
         except Exception as _inc_err:
             print(f"[CHECK-OUT] increment_completed_hours failed (non-fatal): {_inc_err}")
+        # Fire-and-forget FCM notification — must not break attendance
+        try:
+            import threading as _co_threading
+            from services.notification_service import notify_check_in_out as _notify_co
+            _co_student = _get_current_user(svc, current_user_id)
+            _co_hte = (_co_student or {}).get('company') or (_co_student or {}).get('companyName') or 'your HTE'
+            _co_name = (_co_student or {}).get('name') or current_user_id
+            _co_time = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime('%I:%M %p')
+            _co_threading.Thread(
+                target=_notify_co,
+                args=(current_user_id, _co_name, _co_hte, 'Out', _co_time),
+                daemon=True,
+            ).start()
+        except Exception as _co_fcm_err:
+            print(f'[CHECK-OUT] FCM notify error (non-fatal): {_co_fcm_err}')
         return jsonify({
             'success': True,
             'record': result['record'],

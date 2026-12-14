@@ -93,23 +93,28 @@ class LocationService:
 
     @staticmethod
     def looks_like_ustp_oroquieta_campus(name=None, address=None):
+        """Return True only when the name/address explicitly identifies USTP
+        (requires 'ustp' OR 'university of science' in the text, in addition
+        to a Philippine place reference).  Plain 'oroquieta' + 'campus' is no
+        longer sufficient to trigger the USTP coordinate substitution."""
         text = f'{name or ""} {address or ""}'.lower()
         if not text.strip():
             return False
-        mentions_campus = (
+        # Require a clear USTP identifier
+        mentions_ustp = (
             'ustp' in text
             or 'university of science' in text
-            or 'oroquieta city campus' in text
         )
+        if not mentions_ustp:
+            return False
+        # Also require a local place reference
         mentions_place = (
             'oroquieta' in text
             or 'mobod' in text
             or 'canubay' in text
             or 'misamis occidental' in text
         )
-        return (mentions_campus and mentions_place) or (
-            'oroquieta' in text and 'campus' in text
-        )
+        return mentions_place
 
     @classmethod
     def is_near_ustp_oroquieta_campus(cls, lat, lng):

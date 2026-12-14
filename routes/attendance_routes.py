@@ -244,10 +244,8 @@ def _absolutize_attendance_record(record):
 
 
 def _enforce_gps_radius(svc: FirebaseService, user_id: str, latitude, longitude):
-    """GPS radius check — DISABLED. Always passes to allow check-in from any location.
-    GPS coordinates are still recorded but not used to block attendance.
-    """
-    return None
+    """GPS radius enforcement — checks that the user is within their assigned HTE radius."""
+    cannot_verify = ('Cannot verify your location. Please ensure your HTE has a registered address and try again.', 422)
 
     try:
         user = _get_current_user(svc, user_id)
@@ -574,19 +572,16 @@ def record_checkin():
     if not parsed.get('_faceVerifiedPresent', True):
         return jsonify({'error': 'face_verified field is required. Face verification must be completed before check-in.'}), 403
 
-    # GPS coordinates are recorded when available but never block attendance.
-    # (location_disabled flag and coordinate validation removed — any GPS state is accepted.)
     if not face_verified:
         return jsonify({'error': 'Face verification required. Please retake your photo.'}), 400
     if not liveness_verified:
         return jsonify({'error': 'Liveness check required. Please blink during capture.'}), 400
 
     # ── Server-side GPS radius enforcement ───────────────────────────────────
-    # GPS radius check DISABLED - always allow check-in from any location
-    # if not location_disabled:
-    #     radius_error = _enforce_gps_radius(svc, current_user_id, latitude, longitude)
-    #     if radius_error:
-    #         return jsonify({'error': radius_error[0]}), radius_error[1]
+    if not location_disabled:
+        radius_error = _enforce_gps_radius(svc, current_user_id, latitude, longitude)
+        if radius_error:
+            return jsonify({'error': radius_error[0]}), radius_error[1]
 
     # Use Philippine Time (UTC+8) for the date field so records are stored
     # under the local calendar date, not the UTC date.
@@ -923,17 +918,14 @@ def record_checkout():
     if not parsed.get('_faceVerifiedPresent', True):
         return jsonify({'error': 'face_verified field is required. Face verification must be completed before check-out.'}), 403
 
-    # GPS coordinates are recorded when available but never block attendance.
-    # (location_disabled flag and coordinate validation removed — any GPS state is accepted.)
     if not face_verified:
         return jsonify({'error': 'Face verification required. Please retake your photo.'}), 400
 
     # ── Server-side GPS radius enforcement ───────────────────────────────────
-    # GPS radius check DISABLED - always allow check-in from any location
-    # if not location_disabled:
-    #     radius_error = _enforce_gps_radius(svc, current_user_id, latitude, longitude)
-    #     if radius_error:
-    #         return jsonify({'error': radius_error[0]}), radius_error[1]
+    if not location_disabled:
+        radius_error = _enforce_gps_radius(svc, current_user_id, latitude, longitude)
+        if radius_error:
+            return jsonify({'error': radius_error[0]}), radius_error[1]
 
     today = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime('%Y-%m-%d')
 

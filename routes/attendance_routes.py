@@ -16,6 +16,7 @@ from services.location_service import (
 )
 from routes.face_routes import _registered_image_bytes, _image_match_score, _parse_descriptor, _descriptor_distance
 import os
+import copy
 import uuid
 import uuid as _uuid
 import urllib.parse as _urllib_parse
@@ -90,6 +91,10 @@ def _latest_open_log_index(logs: list):
 
 
 def _entry_hours(entry: dict):
+    # Absent sessions never credit hours, even if a legacy record stored some.
+    if str((entry or {}).get('status') or '').strip().lower() == 'absent' \
+            or entry.get('autoAbsent'):
+        return 0.0
     hours = entry.get('workHours', entry.get('hours'))
     if hours is None:
         hours = FirebaseService._hours_between(entry.get('checkIn'), entry.get('checkOut'))
@@ -449,62 +454,92 @@ def get_all_attendance_records():
             record['company'] = (student.get('company') or student.get('companyName') or '').strip()
         enriched_records.append(_absolutize_attendance_record(record))
 
-    # ── Recalculate late/present/incomplete status using CURRENT OJT settings ─
-    # This corrects any records whose status was set when a supervisor had
-    # incorrectly changed the OJT start time. A per-student supervisor schedule
-    # overrides the global OJT settings.
+    # ── Recalculate present/late/absent status and credited hours using the
+    # CURRENT OJT schedule (per-student override → supervisor schedule →
+    # global settings). A check-in at or after the session end time is
+    # absent and credits 0 hours. Corrected values are also written back to
+    # the stored record so reports and total-hour endpoints stay consistent.
     try:
         settings = svc.get_settings()
-        global_morning_ci   = settings.get('ojtMorningCheckinTime', settings.get('ojtStartTime', '08:00'))
-        global_afternoon_ci = settings.get('ojtAfternoonCheckinTime', '13:00')
-        global_morning_co   = settings.get('ojtMorningCheckoutTime', '12:00')
-        global_threshold = int(settings.get('lateThreshold', 15))
+        completed_hours_fixes = {}
         for rec in enriched_records:
-            check_in = rec.get('checkIn')
-            if not check_in:
-                if rec.get('status') != 'absent':
-                    rec['status'] = 'absent'
-                continue
-            # Only recalculate present/late/incomplete — do not touch 'absent'
-            if rec.get('status') == 'absent':
-                continue
-            try:
-                # Check for incomplete (has open session)
-                time_logs = rec.get('timeLogs') or []
-                has_open = any(e.get('checkIn') and not e.get('checkOut') for e in time_logs)
-                has_checkout = bool(rec.get('checkOut'))
-                if has_open and not has_checkout:
-                    rec['status'] = 'incomplete'
+            stu = user_map.get(rec.get('userId'))
+            schedule = svc.get_student_session_schedule(stu, settings)
+            time_logs = [
+                copy.deepcopy(e) if isinstance(e, dict) else e
+                for e in (rec.get('timeLogs') or [])
+            ]
+            orig_status = rec.get('status')
+            orig_hours = rec.get('workHours')
+            needs_fix = False
+            for entry in time_logs:
+                if not isinstance(entry, dict):
                     continue
-                # Resolve per-student override
-                stu = user_map.get(rec.get('userId'))
-                morning_ci_str = (stu.get('ojtMorningCheckinTime') if stu else None) or global_morning_ci
-                morning_co_str = (stu.get('ojtMorningCheckoutTime') if stu else None) or global_morning_co
-                afternoon_ci_str = (stu.get('ojtAfternoonCheckinTime') if stu else None) or global_afternoon_ci
-                stu_threshold = stu.get('ojtLateThresholdMinutes') if stu else None
-                if stu_threshold is None:
-                    stu_threshold = stu.get('ojtLateThreshold') if stu else None
-                late_threshold = int(stu_threshold if stu_threshold is not None else global_threshold)
-                from datetime import datetime as _dt
-                time_part = str(check_in).strip()[:5]  # "HH:MM"
-                ci_h, ci_m = map(int, time_part.split(':'))
-                checkin_total = ci_h * 60 + ci_m
-                # Determine which session this check-in belongs to
-                def _tmin(hhmm):
-                    h2, m2 = map(int, hhmm.split(':'))
-                    return h2 * 60 + m2
-                mci_min = _tmin(morning_ci_str)
-                mco_min = _tmin(morning_co_str)
-                aci_min = _tmin(afternoon_ci_str)
-                # Pick the correct session start for the late-threshold calculation
-                if checkin_total < mco_min:
-                    session_start_min = mci_min
+                ci = entry.get('checkIn')
+                if not ci:
+                    if entry.get('autoAbsent'):
+                        entry['workHours'] = 0.0
+                        entry['hours'] = 0.0
+                    continue
+                session = _log_session(entry) or 'afternoon'
+                ci_minutes = svc.checkin_minutes_of_day(ci)
+                if ci_minutes is not None and not entry.get('autoAbsent'):
+                    entry['status'] = svc.attendance_status_for_checkin(
+                        session, ci_minutes, schedule
+                    )
+                if entry.get('checkOut'):
+                    hours = svc.credited_session_hours(
+                        session, ci, entry.get('checkOut'), schedule
+                    )
                 else:
-                    session_start_min = aci_min
-                cutoff_total = session_start_min + late_threshold
-                rec['status'] = 'late' if checkin_total > cutoff_total else 'present'
-            except Exception:
-                pass  # leave status unchanged if time parse fails
+                    hours = 0.0
+                if entry.get('workHours') != hours or entry.get('hours') != hours:
+                    entry['workHours'] = hours
+                    entry['hours'] = hours
+                    needs_fix = True
+
+            status = svc.aggregate_attendance_status(
+                time_logs, fallback=str(orig_status or 'present')
+            )
+            total_hours = round(
+                sum(_entry_hours(e) for e in time_logs
+                    if isinstance(e, dict) and e.get('checkOut')),
+                2,
+            )
+            rec['timeLogs'] = time_logs
+            rec['status'] = status
+            rec['workHours'] = total_hours
+            rec['hours'] = total_hours
+
+            if (needs_fix or status != orig_status or total_hours != orig_hours) \
+                    and rec.get('id'):
+                uid = rec.get('userId')
+                try:
+                    svc.update_attendance_record(rec['id'], {
+                        'status': status,
+                        'workHours': total_hours,
+                        'hours': total_hours,
+                        'timeLogs': time_logs,
+                    })
+                    if uid:
+                        completed_hours_fixes[uid] = True
+                except Exception as _fix_err:
+                    print(f"[attendance/all] status fix write failed for {rec.get('id')}: {_fix_err}")
+
+        # Re-sync the running completedHours total for any student whose
+        # stored records were just corrected (e.g. sessions that used to be
+        # credited as late but are absent under the current schedule).
+        for uid in completed_hours_fixes:
+            try:
+                user_records = svc.get_attendance_records(user_id=uid)
+                credited = round(sum(
+                    float(r.get('workHours') or 0)
+                    for r in user_records
+                    if str(r.get('status') or '').strip().lower() != 'absent'
+                ), 2)
+                svc.update_user(uid, {'completedHours': credited})
+            except Exception as _hours_err:
+                print(f"[attendance/all] completedHours re-sync failed for {uid}: {_hours_err}")
     except Exception as recalc_err:
         print(f"[attendance/all] Status recalc skipped: {recalc_err}")
 
@@ -633,12 +668,18 @@ def record_checkin():
             session = 'afternoon'
             session_checkin_str = afternoon_checkin_str
 
-        # Determine late status
-        if session in ('morning', 'afternoon'):
-            cutoff_total = _t(session_checkin_str) + late_thresh_min
-            attendance_status = 'late' if now_total > cutoff_total else 'present'
+        # Determine status against the session window:
+        #   absent — check-in at/after the session end time
+        #   late   — after the grace cutoff but still inside the session
+        #   present — on or before session start + late threshold
+        session_start_total = t_morning_ci if session == 'morning' else t_afternoon_ci
+        session_end_total   = t_morning_co if session == 'morning' else t_afternoon_co
+        if now_total >= session_end_total:
+            attendance_status = 'absent'
+        elif now_total > session_start_total + late_thresh_min:
+            attendance_status = 'late'
         else:
-            attendance_status = 'present'  # should not reach here after outside-session block above
+            attendance_status = 'present'
 
         print(f"[CHECK-IN] session={session} now={now_ph.strftime('%H:%M')} status={attendance_status}")
 
@@ -1010,9 +1051,18 @@ def record_checkout():
         entry['checkOutFaceVerified'] = face_verified
         entry['locationDisabled']     = location_disabled
 
-        session_hours = FirebaseService._hours_between(
-            entry.get('checkIn'), official_checkout_iso
-        ) or 0.0
+        # ── Status/hours under the current schedule ───────────────────────────
+        # An invalid (post-session-end) check-in keeps its absent status and
+        # credits 0 hours; valid sessions are clamped to the session window.
+        schedule = svc.get_student_session_schedule(student, settings)
+        ci_minutes = svc.checkin_minutes_of_day(entry.get('checkIn'))
+        if ci_minutes is not None and not entry.get('autoAbsent'):
+            entry['status'] = svc.attendance_status_for_checkin(
+                checkout_session, ci_minutes, schedule
+            )
+        session_hours = svc.credited_session_hours(
+            checkout_session, entry.get('checkIn'), official_checkout_iso, schedule
+        )
         entry['workHours'] = session_hours
         entry['hours'] = session_hours  # alias per spec
         time_logs[open_idx] = entry
@@ -1021,20 +1071,9 @@ def record_checkout():
         # intentionally excluded until it has a check-out timestamp.
         total_hours = _completed_hours(time_logs)
 
-        has_open = any(_is_open_log(e) for e in time_logs)
-        if has_open:
-            overall_status = 'incomplete'
-        else:
-            completed = [e for e in time_logs if e.get('checkOut')]
-            if completed:
-                last_status = completed[-1].get(
-                    'status', normalized.get('status', 'present')
-                )
-                overall_status = last_status if last_status in (
-                    'present', 'late', 'absent'
-                ) else normalized.get('status', 'present')
-            else:
-                overall_status = normalized.get('status', 'present')
+        overall_status = svc.aggregate_attendance_status(
+            time_logs, fallback=str(normalized.get('status') or 'present')
+        )
 
         update_data = {
             'timeLogs':             time_logs,
@@ -1146,22 +1185,27 @@ def auto_checkout():
 
         entry = time_logs[open_idx]
         session = _log_session(entry) or 'morning'
+
+        # Recompute status/hours against the current schedule — a check-in
+        # at/after the session end is absent and credits 0 hours.
+        schedule = svc.get_student_session_schedule(student, settings)
+        ci_minutes = svc.checkin_minutes_of_day(entry.get('checkIn'))
+        if ci_minutes is not None and not entry.get('autoAbsent'):
+            entry['status'] = svc.attendance_status_for_checkin(
+                session, ci_minutes, schedule
+            )
         entry['checkOut'] = check_out_iso
         entry['autoCheckout'] = True
-        entry['workHours'] = FirebaseService._hours_between(
-            entry.get('checkIn'), check_out_iso
-        ) or 0.0
+        entry['workHours'] = svc.credited_session_hours(
+            session, entry.get('checkIn'), check_out_iso, schedule
+        )
         entry['hours'] = entry['workHours']
         time_logs[open_idx] = entry
 
         total_hours = _completed_hours(time_logs)
-        has_open = any(_is_open_log(e) for e in time_logs)
-        if has_open:
-            overall_status = 'incomplete'
-        else:
-            completed = [e for e in time_logs if e.get('checkOut')]
-            last_status = completed[-1].get('status', normalized.get('status', 'present')) if completed else normalized.get('status', 'present')
-            overall_status = last_status if last_status in ('present', 'late', 'absent') else normalized.get('status', 'present')
+        overall_status = svc.aggregate_attendance_status(
+            time_logs, fallback=str(normalized.get('status') or 'present')
+        )
 
         update_data = {
             'timeLogs':   time_logs,
@@ -1275,10 +1319,14 @@ def get_attendance_summary():
     )
     print(f"[ATTENDANCE SUMMARY] User: {current_user_id}, Records found: {len(records)}")
     total_days   = len(records)
-    present_days = sum(1 for r in records if r.get('status') in ('present', 'late') or r.get('checkIn'))
+    present_days = sum(1 for r in records if r.get('status') in ('present', 'late'))
     late_days    = sum(1 for r in records if r.get('status') == 'late')
     absent_days  = total_days - present_days
-    total_hours  = sum(float(r.get('workHours') or 0) for r in records)
+    total_hours  = sum(
+        float(r.get('workHours') or 0)
+        for r in records
+        if str(r.get('status') or '').strip().lower() != 'absent'
+    )
     result = {
         'totalDays':      total_days,
         'presentDays':    present_days,

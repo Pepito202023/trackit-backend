@@ -35,6 +35,27 @@ def _effective_role(role: str) -> str:
     return ROLE_ALIASES.get(r, r)
 
 
+def _record_credited_hours(record: dict) -> float:
+    """Credited OJT hours for one attendance record.
+
+    Absent records always credit 0 hours — including legacy records that
+    pre-date timeLogs and only carry top-level check-in/check-out stamps.
+    """
+    if str((record or {}).get('status') or '').strip().lower() == 'absent':
+        return 0.0
+    hours = float(record.get('workHours') or 0)
+    if hours > 0:
+        return hours
+    if record.get('checkIn') and record.get('checkOut'):
+        try:
+            ci = datetime.fromisoformat(str(record['checkIn']).replace('Z', '+00:00'))
+            co = datetime.fromisoformat(str(record['checkOut']).replace('Z', '+00:00'))
+            return max(0.0, (co - ci).total_seconds() / 3600)
+        except Exception:
+            return 0.0
+    return 0.0
+
+
 @ojt_bp.route('/hours/<student_id>', methods=['GET'])
 @jwt_required()
 def get_student_ojt_hours(student_id):
@@ -56,16 +77,7 @@ def get_student_ojt_hours(student_id):
     daily_hours = []
 
     for record in records:
-        # Use the pre-calculated workHours field (sum of all timeLogs sessions).
-        # Fall back to wall-clock span only for legacy records that pre-date timeLogs.
-        hours = float(record.get('workHours') or 0)
-        if hours == 0 and record.get('checkIn') and record.get('checkOut'):
-            try:
-                ci = datetime.fromisoformat(record['checkIn'])
-                co = datetime.fromisoformat(record['checkOut'])
-                hours = (co - ci).total_seconds() / 3600
-            except Exception:
-                pass
+        hours = _record_credited_hours(record)
         if hours > 0:
             total_hours += hours
             total_days += 1
@@ -113,15 +125,7 @@ def get_all_ojt_hours():
 
         total_hours = 0
         for record in records:
-            hours = float(record.get('workHours') or 0)
-            if hours == 0 and record.get('checkIn') and record.get('checkOut'):
-                try:
-                    ci = datetime.fromisoformat(record['checkIn'])
-                    co = datetime.fromisoformat(record['checkOut'])
-                    hours = (co - ci).total_seconds() / 3600
-                except Exception:
-                    pass
-            total_hours += hours
+            total_hours += _record_credited_hours(record)
 
         progress_percentage = (total_hours / required_hours * 100) if required_hours > 0 else 0
         remaining_hours = max(0, required_hours - total_hours)
@@ -161,15 +165,7 @@ def get_ojt_summary():
         records = svc.get_attendance_records(user_id=student_id)
         total_hours = 0
         for record in records:
-            hours = float(record.get('workHours') or 0)
-            if hours == 0 and record.get('checkIn') and record.get('checkOut'):
-                try:
-                    ci = datetime.fromisoformat(record['checkIn'])
-                    co = datetime.fromisoformat(record['checkOut'])
-                    hours = (co - ci).total_seconds() / 3600
-                except Exception:
-                    pass
-            total_hours += hours
+            total_hours += _record_credited_hours(record)
         total_hours_all += total_hours
         if total_hours >= required_hours:
             completed_students += 1
@@ -451,15 +447,7 @@ def get_student_total_hours(student_id):
     records = svc.get_attendance_records(user_id=student_id)
     worked_hours = 0
     for record in records:
-        hours = float(record.get('workHours') or 0)
-        if hours == 0 and record.get('checkIn') and record.get('checkOut'):
-            try:
-                ci = datetime.fromisoformat(record['checkIn'])
-                co = datetime.fromisoformat(record['checkOut'])
-                hours = (co - ci).total_seconds() / 3600
-            except Exception:
-                pass
-        worked_hours += hours
+        worked_hours += _record_credited_hours(record)
 
     remaining_hours = max(0, total_hours - worked_hours)
     progress_percentage = (worked_hours / total_hours * 100) if total_hours > 0 else 0
@@ -487,14 +475,7 @@ def export_ojt_report(student_id):
     daily_records = []
 
     for record in records:
-        hours = float(record.get('workHours') or 0)
-        if hours == 0 and record.get('checkIn') and record.get('checkOut'):
-            try:
-                ci = datetime.fromisoformat(record['checkIn'])
-                co = datetime.fromisoformat(record['checkOut'])
-                hours = (co - ci).total_seconds() / 3600
-            except Exception:
-                pass
+        hours = _record_credited_hours(record)
         if hours > 0:
             total_hours += hours
             daily_records.append({

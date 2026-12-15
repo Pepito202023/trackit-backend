@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 # Default schedule times (Manila)
 DEFAULT_MORNING_CHECKOUT  = '12:00'   # morning absent check fires at this time
-DEFAULT_AFTERNOON_CUTOFF  = '18:00'   # afternoon absent check fires at this time
+DEFAULT_AFTERNOON_CUTOFF  = '17:00'   # afternoon absent check fires at this time
 _MANILA_OFFSET = timedelta(hours=8)
 
 
@@ -53,11 +53,12 @@ class AbsentDetectorService:
         logger.info('[AbsentDetector] Starting absent detector service')
         # Retrieve schedule times from global settings (best-effort)
         morning_checkout_hhmm = '12:00'
-        afternoon_cutoff_hhmm = '18:00'
+        afternoon_cutoff_hhmm = '17:00'
         try:
             if self._firebase_svc:
                 s = self._firebase_svc.get_settings()
                 morning_checkout_hhmm = s.get('ojtMorningCheckoutTime', '12:00')
+                afternoon_cutoff_hhmm = s.get('ojtAfternoonCheckoutTime', '17:00')
         except Exception:
             pass
 
@@ -281,14 +282,48 @@ def create_absent_record(user_id: str, date_str: str, session: str, firebase_svc
         return False
 
     if existing:
-        time_logs = existing.get('timeLogs') or []
+        time_logs = [
+            e for e in (existing.get('timeLogs') or [])
+            if isinstance(e, dict)
+        ]
 
-        # If any timeLogs entry for this session has a check-in → do NOT mark absent
-        has_checkin = any(
-            e.get('session') == session and e.get('checkIn')
-            for e in time_logs
-        )
-        if has_checkin:
+        # Recompute each same-session check-in against the current schedule:
+        # a check-in at/after the session end is an invalid (absent) session
+        # and must credit 0 hours — it does NOT block the absent record.
+        schedule = None
+        has_valid_checkin = False
+        for entry in time_logs:
+            entry_session = str(entry.get('session') or '').strip().lower()
+            if entry_session not in ('morning', 'afternoon'):
+                continue
+            if entry_session != session or not entry.get('checkIn'):
+                continue
+            if schedule is None:
+                try:
+                    schedule = firebase_svc.get_student_session_schedule(
+                        firebase_svc.get_user(user_id),
+                        firebase_svc.get_settings(),
+                    )
+                except Exception as sched_err:
+                    logger.warning(f'[create_absent_record] schedule lookup failed: {sched_err}')
+                    schedule = {}
+            minutes = firebase_svc.checkin_minutes_of_day(entry.get('checkIn'))
+            entry_status = (
+                firebase_svc.attendance_status_for_checkin(session, minutes, schedule)
+                if minutes is not None else 'present'
+            )
+            entry['status'] = entry_status
+            if entry_status == 'absent':
+                entry['workHours'] = 0.0
+                entry['hours'] = 0.0
+            else:
+                has_valid_checkin = True
+
+        if has_valid_checkin:
+            try:
+                firebase_svc.update_attendance_record(existing['id'], {'timeLogs': time_logs})
+            except Exception as sync_err:
+                logger.warning(f'[create_absent_record] status sync failed for {user_id}: {sync_err}')
             return False
 
         # If an auto-absent record already exists for this session → skip
@@ -314,12 +349,23 @@ def create_absent_record(user_id: str, date_str: str, session: str, firebase_svc
             'absentType': session,
             'autoAbsent': True,
             'status':     'absent',
+            'workHours':  0.0,
+            'hours':      0.0,
             'createdAt':  now_iso,
         }
         time_logs.append(absent_log)
+        total_hours = round(sum(
+            float(e.get('workHours') or 0.0)
+            for e in time_logs if e.get('checkOut')
+        ), 2)
         try:
             firebase_svc.update_attendance_record(existing['id'], {
                 'timeLogs':  time_logs,
+                'status':    firebase_svc.aggregate_attendance_status(
+                    time_logs, fallback=str(existing.get('status') or 'absent')
+                ),
+                'workHours': total_hours,
+                'hours':     total_hours,
                 'updatedAt': now_iso,
             })
             logger.info(f'[create_absent_record] Appended {session} absent log to existing record for {user_id} on {date_str}')
@@ -337,12 +383,16 @@ def create_absent_record(user_id: str, date_str: str, session: str, firebase_svc
         'session':    session,
         'absentType': session,
         'autoAbsent': True,
+        'workHours':  0.0,
+        'hours':      0.0,
         'createdAt':  now_iso,
         'timeLogs': [{
             'session':    session,
             'absentType': session,
             'autoAbsent': True,
             'status':     'absent',
+            'workHours':  0.0,
+            'hours':      0.0,
             'createdAt':  now_iso,
         }],
     }

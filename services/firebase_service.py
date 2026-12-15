@@ -1289,20 +1289,58 @@ class FirebaseService:
                     ])
                 print(f"[dashboard_stats] total students: {total_employees}")
                 
-                # Get today's attendance
-                today = datetime.now().strftime('%Y-%m-%d')
+                # Get today's attendance — records are stored under the
+                # Philippine calendar date (UTC+8), so use that date here too.
+                today = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime('%Y-%m-%d')
                 attendance_ref = self.db.collection('attendance')
                 today_attendance = list(attendance_ref.where('date', '==', today).get())
-                
-                present_today = len([r for r in today_attendance if r.to_dict().get('status') == 'present'])
-                late_today = len([r for r in today_attendance if r.to_dict().get('status') == 'late'])
+
+                # Normalize each record so statuses follow the same
+                # Present/Late/Absent rules used by check-in/check-out — a
+                # check-in at/after the session end counts as absent, never late.
+                settings = self.get_settings()
+                user_cache = {}
+                normalized_today = []
+                for att_doc in today_attendance:
+                    rec = dict(att_doc.to_dict() or {})
+                    rec['id'] = att_doc.id
+                    uid = rec.get('userId')
+                    student = user_cache.get(uid)
+                    if student is None and uid:
+                        student = self.get_user(uid)
+                        user_cache[uid] = student
+                    normalized_today.append(self.normalize_attendance_record(
+                        rec, student=student, settings=settings
+                    ))
+
+                # Count from both the day-level status and the per-session
+                # log statuses so a student who checked in late (even while
+                # still checked in) still counts as late, and an invalid
+                # after-session-end check-in counts as absent.
+                def _has_session_status(rec, name):
+                    logs = rec.get('timeLogs') or []
+                    return any(
+                        isinstance(e, dict)
+                        and str(e.get('status') or '').strip().lower() == name
+                        for e in logs
+                    )
+
+                present_today = sum(
+                    1 for r in normalized_today
+                    if str(r.get('status') or '').strip().lower() == 'present'
+                    or _has_session_status(r, 'present')
+                )
+                late_today = sum(
+                    1 for r in normalized_today
+                    if str(r.get('status') or '').strip().lower() == 'late'
+                    or _has_session_status(r, 'late')
+                )
                 absent_today = total_employees - present_today - late_today
-                
+
                 # Get recent attendance
                 recent_attendance = []
-                for att_doc in today_attendance[:5]:
-                    att_data = att_doc.to_dict()
-                    check_in_loc = att_data.get('checkInLocation', {})
+                for att_data in normalized_today[:5]:
+                    check_in_loc = att_data.get('checkInLocation', {}) or {}
                     address = check_in_loc.get('address', '') if check_in_loc else ''
                     recent_attendance.append({
                         'employeeName': att_data.get('employeeName', 'Unknown'),
@@ -1655,6 +1693,162 @@ class FirebaseService:
                 minutes = afternoon_checkin_minutes
         return 'morning' if minutes < afternoon_checkin_minutes else 'afternoon'
 
+    # ── Two-session attendance rules (authoritative for the whole system) ────
+    # present — check-in on or before session start + late threshold
+    # late    — check-in after the grace cutoff but before the session ends
+    # absent  — check-in at/after the session end time, or no check-in at all
+    # Credited hours are the overlap of the check-in..check-out interval with
+    # the session window; an absent session always credits 0 hours.
+
+    _SUPERVISOR_SCHEDULE_CACHE_TTL = 60.0
+
+    def _get_supervisor_schedule_cached(self, supervisor_id: str) -> Dict:
+        """Supervisor schedule with a short in-process TTL cache."""
+        cache = getattr(self, '_supervisor_schedule_cache', None)
+        if cache is None:
+            cache = self._supervisor_schedule_cache = {}
+        import time as _time
+        now = _time.monotonic()
+        cached = cache.get(supervisor_id)
+        if cached and now - cached[0] < self._SUPERVISOR_SCHEDULE_CACHE_TTL:
+            return cached[1]
+        schedule = self.get_supervisor_schedule(supervisor_id) or {}
+        cache[supervisor_id] = (now, schedule)
+        return schedule
+
+    def get_student_session_schedule(self, student: Optional[Dict] = None,
+                                     settings: Optional[Dict] = None) -> Dict:
+        """Effective two-session schedule in minutes since midnight (Manila).
+
+        Resolution order: per-student override fields → the assigned
+        supervisor's saved schedule → global OJT settings → defaults.
+        """
+        student = student or {}
+        settings = settings or {}
+        supervisor_id = str(student.get('supervisorId') or '').strip()
+        sup = self._get_supervisor_schedule_cached(supervisor_id) if supervisor_id else {}
+
+        def _pick(student_key, sup_key, settings_keys, default_minutes):
+            value = student.get(student_key)
+            if value in (None, ''):
+                value = sup.get(sup_key)
+            if value in (None, ''):
+                for key in settings_keys:
+                    if settings.get(key):
+                        value = settings.get(key)
+                        break
+            return self._minutes_from_hhmm(value, default_minutes)
+
+        threshold = student.get('ojtLateThresholdMinutes')
+        if threshold in (None, ''):
+            threshold = student.get('ojtLateThreshold')
+        if threshold in (None, ''):
+            threshold = sup.get('lateThresholdMinutes', sup.get('lateThreshold'))
+        if threshold in (None, ''):
+            threshold = settings.get('lateThreshold', 15)
+        try:
+            threshold = int(threshold)
+        except (TypeError, ValueError):
+            threshold = 15
+
+        return {
+            'morningStart': _pick(
+                'ojtMorningCheckinTime', 'morningCheckinTime',
+                ('ojtMorningCheckinTime', 'ojtStartTime'), 8 * 60),
+            'morningEnd': _pick(
+                'ojtMorningCheckoutTime', 'morningCheckoutTime',
+                ('ojtMorningCheckoutTime',), 12 * 60),
+            'afternoonStart': _pick(
+                'ojtAfternoonCheckinTime', 'afternoonCheckinTime',
+                ('ojtAfternoonCheckinTime',), 13 * 60),
+            'afternoonEnd': _pick(
+                'ojtAfternoonCheckoutTime', 'afternoonCheckoutTime',
+                ('ojtAfternoonCheckoutTime', 'ojtEndTime'), 17 * 60),
+            'lateThreshold': threshold,
+        }
+
+    @staticmethod
+    def session_window(schedule: Dict, session) -> tuple:
+        if str(session or '').strip().lower() == 'morning':
+            return schedule['morningStart'], schedule['morningEnd']
+        return schedule['afternoonStart'], schedule['afternoonEnd']
+
+    @classmethod
+    def attendance_status_for_checkin(cls, session, checkin_minutes,
+                                      schedule: Dict) -> str:
+        start, end = cls.session_window(schedule, session)
+        threshold = int((schedule or {}).get('lateThreshold', 15))
+        if checkin_minutes >= end:
+            return 'absent'
+        if checkin_minutes <= start + threshold:
+            return 'present'
+        return 'late'
+
+    @classmethod
+    def checkin_minutes_of_day(cls, check_in) -> Optional[int]:
+        dt = cls._attendance_datetime(check_in)
+        if dt is not None:
+            return dt.hour * 60 + dt.minute
+        try:
+            parts = str(check_in).strip().split(':')
+            return int(parts[0]) * 60 + int(parts[1])
+        except Exception:
+            return None
+
+    @classmethod
+    def credited_session_hours(cls, session, check_in, check_out,
+                               schedule: Dict) -> float:
+        """Credited hours for one session — clamped to the session window.
+
+        Sessions whose check-in lands at/after the session end time are absent
+        and always credit 0 hours.
+        """
+        if not check_in or not check_out:
+            return 0.0
+        start_min, end_min = cls.session_window(schedule, session)
+        ci = cls._attendance_datetime(check_in)
+        co = cls._attendance_datetime(check_out)
+        if ci is None or co is None:
+            return 0.0
+        ci_minutes = ci.hour * 60 + ci.minute
+        if cls.attendance_status_for_checkin(session, ci_minutes, schedule) == 'absent':
+            return 0.0
+        window_start = ci.replace(
+            hour=start_min // 60, minute=start_min % 60, second=0, microsecond=0
+        )
+        window_end = ci.replace(
+            hour=end_min // 60, minute=end_min % 60, second=0, microsecond=0
+        )
+        begin = ci if ci > window_start else window_start
+        finish = co if co < window_end else window_end
+        seconds = (finish - begin).total_seconds()
+        if seconds <= 0:
+            return 0.0
+        return round(seconds / 3600, 2)
+
+    @staticmethod
+    def aggregate_attendance_status(logs, fallback: str = 'present') -> str:
+        """Day-level status derived from the per-session log entries."""
+        any_checkin = False
+        latest_valid = None
+        has_open_valid = False
+        for entry in logs or []:
+            if not isinstance(entry, dict) or not entry.get('checkIn'):
+                continue
+            any_checkin = True
+            status = str(entry.get('status') or '').strip().lower()
+            if status == 'absent' or entry.get('autoAbsent'):
+                continue
+            latest_valid = status if status in ('present', 'late') else 'present'
+            if not entry.get('checkOut'):
+                has_open_valid = True
+        if not any_checkin:
+            return 'absent'
+        if has_open_valid:
+            return 'incomplete'
+        # No valid session at all (e.g. only invalid/absent check-ins) → absent
+        return latest_valid or 'absent'
+
     @staticmethod
     def _hours_between(check_in, check_out) -> Optional[float]:
         start = FirebaseService._attendance_datetime(check_in)
@@ -1724,6 +1918,8 @@ class FirebaseService:
                 student = self.get_user(normalized.get('userId'))
             afternoon_minutes = self._afternoon_checkin_minutes(student, settings)
 
+            schedule = self.get_student_session_schedule(student, settings)
+
             for entry in logs:
                 session = self._attendance_session_name(entry.get('session'))
                 if session is None:
@@ -1732,14 +1928,27 @@ class FirebaseService:
                     )
                 entry['session'] = session
 
-                # Fill a missing duration for closed legacy entries.
-                if entry.get('checkIn') and entry.get('checkOut') \
-                        and entry.get('workHours') is None \
-                        and entry.get('hours') is None:
-                    hours = self._hours_between(entry.get('checkIn'), entry.get('checkOut'))
-                    if hours is not None:
-                        entry['workHours'] = hours
-                        entry['hours'] = hours
+                # Recompute status/hours against the current schedule so every
+                # client sees the same Present/Late/Absent rules. Check-ins at
+                # or after the session end are absent and credit 0 hours.
+                if entry.get('checkIn') and not entry.get('autoAbsent'):
+                    ci_minutes = self.checkin_minutes_of_day(entry.get('checkIn'))
+                    if ci_minutes is not None:
+                        entry['status'] = self.attendance_status_for_checkin(
+                            session, ci_minutes, schedule
+                        )
+                if entry.get('checkIn') and entry.get('checkOut'):
+                    hours = self.credited_session_hours(
+                        session, entry.get('checkIn'), entry.get('checkOut'),
+                        schedule,
+                    )
+                    entry['workHours'] = hours
+                    entry['hours'] = hours
+                elif entry.get('autoAbsent') or str(
+                    entry.get('status') or ''
+                ).strip().lower() == 'absent':
+                    entry['workHours'] = 0.0
+                    entry['hours'] = 0.0
 
             # Some records have one root-level check-out but a timeLogs entry
             # that was created before checkout details were copied into it.
@@ -1786,6 +1995,19 @@ class FirebaseService:
                         entry['checkOutFacePhotoUrl'] = top_check_out_photo
                         break
 
+            # Re-aggregate the top-level status/hours from the session logs so
+            # dashboards, reports, and total-hour endpoints agree with the
+            # per-session rules above. Absent days always carry 0 hours.
+            total_hours = round(sum(
+                float(e.get('workHours') or 0.0)
+                for e in logs
+                if isinstance(e, dict) and e.get('checkOut')
+            ), 2)
+            normalized['workHours'] = total_hours
+            normalized['hours'] = total_hours
+            normalized['status'] = self.aggregate_attendance_status(
+                logs, fallback=str(normalized.get('status') or 'present')
+            )
             normalized['timeLogs'] = logs
 
         return normalized
@@ -3178,6 +3400,8 @@ class FirebaseService:
     def save_supervisor_schedule(self, supervisor_id: str, data: Dict) -> Dict:
         """Persist a supervisor's OJT schedule (startTime/endTime/lateThreshold)."""
         try:
+            # Invalidate the cached schedule so attendance rules pick it up
+            self._supervisor_schedule_cache = {}
             payload = {
                 'startTime': data.get('startTime'),
                 'endTime': data.get('endTime'),

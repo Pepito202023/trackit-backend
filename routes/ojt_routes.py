@@ -35,22 +35,42 @@ def _effective_role(role: str) -> str:
     return ROLE_ALIASES.get(r, r)
 
 
-def _record_credited_hours(record: dict) -> float:
+def _record_credited_hours(record: dict, svc: FirebaseService = None,
+                           student: dict = None, settings: dict = None) -> float:
     """Credited OJT hours for one attendance record.
 
     Absent records always credit 0 hours — including legacy records that
     pre-date timeLogs and only carry top-level check-in/check-out stamps.
+    Legacy stamps without stored hours are clamped to the student's effective
+    session window; the raw check-in-to-check-out span is never used so hours
+    outside the scheduled window cannot be credited.
     """
     if str((record or {}).get('status') or '').strip().lower() == 'absent':
         return 0.0
-    hours = float(record.get('workHours') or 0)
+    try:
+        hours = float(record.get('workHours') or 0)
+    except (TypeError, ValueError):
+        hours = 0.0
     if hours > 0:
         return hours
     if record.get('checkIn') and record.get('checkOut'):
         try:
-            ci = datetime.fromisoformat(str(record['checkIn']).replace('Z', '+00:00'))
-            co = datetime.fromisoformat(str(record['checkOut']).replace('Z', '+00:00'))
-            return max(0.0, (co - ci).total_seconds() / 3600)
+            svc = svc or _get_service()
+            schedule = svc.get_student_session_schedule(student, settings)
+            session = svc._attendance_session_name(record.get('session'))
+            if session is None:
+                session = svc._session_for_checkin(
+                    record['checkIn'], schedule.get('morningEnd', 12 * 60)
+                )
+            ci_minutes = svc.checkin_minutes_of_day(record['checkIn'])
+            if ci_minutes is not None and svc.attendance_status_for_checkin(
+                session, ci_minutes, schedule
+            ) == 'absent':
+                return 0.0
+            clamped = svc.credited_session_hours(
+                session, record['checkIn'], record['checkOut'], schedule
+            )
+            return clamped
         except Exception:
             return 0.0
     return 0.0
@@ -72,12 +92,15 @@ def get_student_ojt_hours(student_id):
 
     print(f"[OJT HOURS] Student: {student_id}, Records found: {len(records)}")
 
+    student = svc.get_user(student_id)
+    settings = svc.get_settings()
+
     total_hours = 0
     total_days = 0
     daily_hours = []
 
     for record in records:
-        hours = _record_credited_hours(record)
+        hours = _record_credited_hours(record, svc, student, settings)
         if hours > 0:
             total_hours += hours
             total_days += 1
@@ -88,8 +111,6 @@ def get_student_ojt_hours(student_id):
                 'checkOut': record.get('checkOut'),
             })
 
-    student = svc.get_user(student_id)
-    settings = svc.get_settings()
     required_hours = settings.get('requiredOjtHours', 600)
     progress_percentage = (total_hours / required_hours * 100) if required_hours > 0 else 0
     remaining_hours = max(0, required_hours - total_hours)
@@ -125,7 +146,7 @@ def get_all_ojt_hours():
 
         total_hours = 0
         for record in records:
-            total_hours += _record_credited_hours(record)
+            total_hours += _record_credited_hours(record, svc, student, settings)
 
         progress_percentage = (total_hours / required_hours * 100) if required_hours > 0 else 0
         remaining_hours = max(0, required_hours - total_hours)
@@ -165,7 +186,7 @@ def get_ojt_summary():
         records = svc.get_attendance_records(user_id=student_id)
         total_hours = 0
         for record in records:
-            total_hours += _record_credited_hours(record)
+            total_hours += _record_credited_hours(record, svc, student, settings)
         total_hours_all += total_hours
         if total_hours >= required_hours:
             completed_students += 1
@@ -224,11 +245,13 @@ def update_ojt_settings():
 
 def _build_two_session_schedule(sched, settings):
     """Build the full two-session schedule response dict from a raw sched doc + global settings fallback."""
-    morning_checkin  = sched.get('morningCheckinTime')  or settings.get('ojtMorningCheckinTime',  '08:00')
+    morning_checkin  = sched.get('morningCheckinTime')  or sched.get('startTime')    or settings.get('ojtMorningCheckinTime',  '08:00')
     morning_checkout = sched.get('morningCheckoutTime') or settings.get('ojtMorningCheckoutTime', '12:00')
     afternoon_checkin  = sched.get('afternoonCheckinTime')  or settings.get('ojtAfternoonCheckinTime',  '13:00')
-    afternoon_checkout = sched.get('afternoonCheckoutTime') or settings.get('ojtAfternoonCheckoutTime', '17:00')
+    afternoon_checkout = sched.get('afternoonCheckoutTime') or sched.get('endTime')    or settings.get('ojtAfternoonCheckoutTime', '17:00')
     late_threshold_min = sched.get('lateThresholdMinutes')
+    if late_threshold_min is None:
+        late_threshold_min = sched.get('lateThreshold')
     if late_threshold_min is None:
         late_threshold_min = settings.get('lateThreshold', 15)
     return {
@@ -445,9 +468,12 @@ def get_student_total_hours(student_id):
     total_hours = settings.get('totalHours', 600)
 
     records = svc.get_attendance_records(user_id=student_id)
+
     worked_hours = 0
     for record in records:
-        worked_hours += _record_credited_hours(record)
+        worked_hours += _record_credited_hours(
+            record, svc, svc.get_user(student_id), settings
+        )
 
     remaining_hours = max(0, total_hours - worked_hours)
     progress_percentage = (worked_hours / total_hours * 100) if total_hours > 0 else 0
@@ -471,11 +497,12 @@ def export_ojt_report(student_id):
         return jsonify({'error': 'Student not found'}), 404
 
     records = svc.get_attendance_records(user_id=student_id)
+    settings = svc.get_settings()
     total_hours = 0
     daily_records = []
 
     for record in records:
-        hours = _record_credited_hours(record)
+        hours = _record_credited_hours(record, svc, student, settings)
         if hours > 0:
             total_hours += hours
             daily_records.append({
@@ -487,7 +514,6 @@ def export_ojt_report(student_id):
                 'status': record.get('status', ''),
             })
 
-    settings = svc.get_settings()
     required_hours = settings.get('requiredOjtHours', 600)
 
     return jsonify({

@@ -198,41 +198,83 @@ def get_reports():
     user_role = _resolve_user_role(current_user_id)
 
     if user_role == 'supervisor':
-        # Supervisor: only see reports from their assigned students
-        my_students = svc.get_students_by_supervisor(current_user_id)
-        student_ids = [s['id'] for s in my_students]
-        if student_id:
-            student_ids = [sid for sid in student_ids if sid == student_id]
-        all_reports = []
-        for sid in student_ids:
-            reps = svc.get_reports(
-                student_id=sid,
-                start_date=start_date,
-                end_date=end_date,
-            )
-            all_reports.extend(reps)
-        # Supervisor sees all reports for their students; filter by status if provided
+        # Supervisor: only see reports from their assigned students.
+        # Primary: look up students assigned to this supervisor.
+        # Fallback (quota exhausted): filter all reports by supervisorId field.
+        try:
+            my_students = svc.get_students_by_supervisor(current_user_id)
+            student_ids = [s['id'] for s in my_students]
+        except Exception:
+            my_students = []
+            student_ids = []
+
+        if student_ids:
+            if student_id:
+                student_ids = [sid for sid in student_ids if sid == student_id]
+            all_reports = []
+            for sid in student_ids:
+                reps = svc.get_reports(
+                    student_id=sid,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                all_reports.extend(reps)
+        else:
+            # Fallback: fetch all reports and filter by supervisorId
+            try:
+                all_reports_raw = svc.get_reports(
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                all_reports = [r for r in all_reports_raw
+                               if r.get('supervisorId') == current_user_id]
+                if student_id:
+                    all_reports = [r for r in all_reports if r.get('studentId') == student_id]
+            except Exception:
+                all_reports = []
+
+        # Filter by status if provided
         if status:
             reports = [r for r in all_reports if r.get('status') == status]
         else:
             reports = all_reports
     elif user_role == 'adviser':
-        # Adviser: see reports from their assigned students that are supervisor_approved
-        my_students = svc.get_students_by_adviser(current_user_id)
-        student_ids = [s['id'] for s in my_students]
-        if student_id:
-            # Further filter if a specific student was requested
-            student_ids = [sid for sid in student_ids if sid == student_id]
-        all_reports = []
-        for sid in student_ids:
-            reps = svc.get_reports(
-                student_id=sid,
-                start_date=start_date,
-                end_date=end_date,
-            )
-            all_reports.extend(reps)
-        # Adviser sees reports that are supervisor_approved (waiting for them) or already adviser-reviewed
-        # Also include any where adviserId matches current user
+        # Adviser: see reports from their assigned students that are supervisor_approved.
+        # Primary: look up students assigned to this adviser.
+        # Fallback (quota exhausted): filter all reports by adviserId field.
+        try:
+            my_students = svc.get_students_by_adviser(current_user_id)
+            student_ids = [s['id'] for s in my_students]
+        except Exception:
+            my_students = []
+            student_ids = []
+
+        if student_ids:
+            if student_id:
+                student_ids = [sid for sid in student_ids if sid == student_id]
+            all_reports = []
+            for sid in student_ids:
+                reps = svc.get_reports(
+                    student_id=sid,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                all_reports.extend(reps)
+        else:
+            # Fallback: fetch all reports and filter by adviserId
+            try:
+                all_reports_raw = svc.get_reports(
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                all_reports = [r for r in all_reports_raw
+                               if r.get('adviserId') == current_user_id]
+                if student_id:
+                    all_reports = [r for r in all_reports if r.get('studentId') == student_id]
+            except Exception:
+                all_reports = []
+
+        # Adviser sees supervisor_approved and above, plus any explicitly assigned to them
         relevant_statuses = {'supervisor_approved', 'adviser_approved', 'approved', 'returned_by_adviser'}
         if status:
             reports = [r for r in all_reports if r.get('status') == status]

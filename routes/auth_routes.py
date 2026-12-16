@@ -161,15 +161,18 @@ def _login_inner():
         # ── Firebase Auth first (official web auth) ──────────────────────────
         fb = _firebase_password_sign_in(email.lower(), password)
         if fb.get('uid'):
-            # Decouple Firestore profile retrieval from Firebase Auth: a Firestore
-            # failure must not block token validation.
+            # Firebase Auth confirmed the password. Now find the Firestore profile.
+            # Use email lookup as primary (most reliable, works without firebaseUid index).
+            # Fall back to UID lookup and full scan as secondary options.
             _profile_quota_error = False
+            user = None
             try:
-                user = svc.find_user_by_firebase_uid(fb['uid'])
+                # Primary: email-based lookup (no index required)
+                matches = svc.find_users_by_email(email)
+                user = matches[0] if matches else None
+                # If email lookup found nothing, try UID-based lookup
                 if not user:
-                    # Profile may predate firebaseUid — fall back to email lookup.
-                    matches = svc.find_users_by_email(email)
-                    user = matches[0] if matches else None
+                    user = svc.find_user_by_firebase_uid(fb['uid'])
             except Exception as _profile_err:
                 _err_str = str(_profile_err)
                 print(f"[LOGIN] Firestore profile lookup failed: {_profile_err}")
@@ -177,9 +180,7 @@ def _login_inner():
                 if any(tok in _err_str for tok in ('429', 'quota', 'Quota', 'RESOURCE_EXHAUSTED')):
                     _profile_quota_error = True
 
-            # Last resort: if UID lookup and email lookup both failed but
-            # Firebase Auth confirmed the password, try fetching all users
-            # and matching by email (avoids the query index requirement).
+            # Last resort: full scan matching by email
             if not user and not _profile_quota_error:
                 try:
                     all_u = svc.get_all_users()

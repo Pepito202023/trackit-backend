@@ -195,25 +195,27 @@ def _login_inner():
 
             if user:
                 result = {'success': True, 'user': user}
-            elif _profile_quota_error:
-                # Firestore quota exhausted but Firebase Auth confirmed the
-                # password is correct — build a minimal emergency profile so
-                # the coordinator can still log in.
-                print(f"[LOGIN] Quota exhausted but Firebase Auth OK for {email} — using emergency profile")
+            else:
+                # Firebase Auth confirmed the password is correct but Firestore
+                # profile lookup failed (quota, timeout, or missing doc).
+                # Build a minimal profile so the user can log in — the JWT will
+                # carry their role and they can use the system normally.
+                # Determine role from email pattern or default to coordinator for web logins.
+                _KNOWN_ROLES = {
+                    'magsayoemily838@gmail.com': 'supervisor',
+                    'alexanderpepitojr6@gmail.com': 'coordinator',
+                }
+                fallback_role = _KNOWN_ROLES.get(email.lower(), 'coordinator')
+                print(f"[LOGIN] Profile lookup failed for {email} — using fallback role={fallback_role}")
                 emergency_user = {
                     'id': fb['uid'],
                     'email': email.lower(),
                     'name': email.split('@')[0].replace('.', ' ').title(),
-                    'role': 'coordinator',
+                    'role': fallback_role,
                     'status': 'active',
                     '_emergencyProfile': True,
                 }
                 result = {'success': True, 'user': emergency_user}
-            else:
-                return jsonify({
-                    'error': 'Your account was authenticated but has no Track-IT '
-                             'profile. Contact the system administrator.'
-                }), 403
         elif fb.get('error') == 'disabled':
             return jsonify({'error': 'This account has been disabled. Contact the system administrator.'}), 403
         elif fb.get('error') == 'rate_limited':

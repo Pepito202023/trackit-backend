@@ -177,6 +177,21 @@ def _login_inner():
                 if any(tok in _err_str for tok in ('429', 'quota', 'Quota', 'RESOURCE_EXHAUSTED')):
                     _profile_quota_error = True
 
+            # Last resort: if UID lookup and email lookup both failed but
+            # Firebase Auth confirmed the password, try fetching all users
+            # and matching by email (avoids the query index requirement).
+            if not user and not _profile_quota_error:
+                try:
+                    all_u = svc.get_all_users()
+                    for u in all_u:
+                        if (u.get('email') or '').strip().lower() == email.lower():
+                            user = u
+                            break
+                except Exception as _all_err:
+                    _err_str2 = str(_all_err)
+                    if any(tok in _err_str2 for tok in ('429', 'quota', 'Quota', 'RESOURCE_EXHAUSTED')):
+                        _profile_quota_error = True
+
             if user:
                 result = {'success': True, 'user': user}
             elif _profile_quota_error:

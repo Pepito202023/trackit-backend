@@ -292,8 +292,25 @@ def health_check():
         'timestamp': datetime.utcnow().isoformat(),
         'service': 'TrackIt API',
         'email_configured': bool(ef and ep),
-        'email_from': ef if ef else 'NOT SET'
+        'email_from': ef if ef else 'NOT SET',
+        'build': '2026-12-16-v5'
     })
+
+
+# ── Temporary debug endpoint: test email lookup ───────────────────────────────
+@app.route('/api/debug/lookup/<path:email>', methods=['GET'])
+def debug_lookup(email):
+    """TEMP: test email lookup. Remove after fix confirmed."""
+    try:
+        users = firebase_service.find_users_by_email(email)
+        return jsonify({
+            'email': email,
+            'found': len(users),
+            'roles': [u.get('role') for u in users],
+            'ids': [u.get('id') for u in users],
+        })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
 
 
 # ── Keep-alive: ping self every 10 minutes to prevent Render free-tier sleep ──

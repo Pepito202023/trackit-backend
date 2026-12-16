@@ -1,0 +1,4 @@
+C:\Users\ADMIN\AppData\Local\Programs\Python\Python311\Lib\site-packages\google\api_core\_python_version_support.py:275: FutureWarning: You are using a Python version (3.11.9) which Google will stop supporting in new releases of google.api_core once it reaches its end of life (2027-10-24). Please upgrade to the latest Python version, or at least Python 3.12, to continue receiving updates for google.api_core past that date.
+  warnings.warn(message, FutureWarning)
+[AbsentDetector] APScheduler not available — using threading.Timer fallback
+Restarted at 2026-12-16 14:47:17

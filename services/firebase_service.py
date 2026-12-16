@@ -594,7 +594,7 @@ class FirebaseService:
         if self.db:
             users_ref = self.db.collection('users')
             for variant in variants:
-                _collect(users_ref.where('email', '==', variant).stream())
+                _collect(_firestore_call(lambda v=variant: list(users_ref.where('email', '==', v).stream())))
 
             # Fallback: stored email may be mixed-case — scan only if the
             # targeted queries found nothing (keeps the common path cheap).
@@ -1148,11 +1148,22 @@ class FirebaseService:
         try:
             if self.db:
                 users = []
-                for doc in self.db.collection('users').where('email', '==', email).stream():
+                for doc in _firestore_call(
+                    lambda: list(self.db.collection('users').where('email', '==', email).stream())
+                ):
                     u = doc.to_dict()
                     u['id'] = doc.id
                     u = self._normalize_user_role(u)
                     users.append(u)
+                # Also try the original email casing if lowercase found nothing
+                if not users and email != (email or '').strip():
+                    for doc in _firestore_call(
+                        lambda: list(self.db.collection('users').where('email', '==', (email or '').strip()).stream())
+                    ):
+                        u = doc.to_dict()
+                        u['id'] = doc.id
+                        u = self._normalize_user_role(u)
+                        users.append(u)
                 return users
             else:
                 if not hasattr(self, 'users_db'):

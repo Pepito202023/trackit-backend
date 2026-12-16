@@ -318,6 +318,7 @@ def debug_lookup(email):
             'roles': [u.get('role') for u in users],
             'ids': [u.get('id') for u in users],
             'direct_doc': direct,
+            'project': firebase_service.db.project if firebase_service.db else 'NO_DB',
         })
     except Exception as e:
         return jsonify({'error': str(e)}), 500

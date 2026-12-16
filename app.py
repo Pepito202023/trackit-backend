@@ -300,14 +300,24 @@ def health_check():
 # ── Temporary debug endpoint: test email lookup ───────────────────────────────
 @app.route('/api/debug/lookup/<path:email>', methods=['GET'])
 def debug_lookup(email):
-    """TEMP: test email lookup. Remove after fix confirmed."""
+    """TEMP: test email lookup and direct doc read."""
     try:
         users = firebase_service.find_users_by_email(email)
+        # Also try direct doc read of known coordinator doc
+        direct = None
+        try:
+            doc = firebase_service.db.collection('users').document('Nh6IJVC4c2ZrFWubUmFX').get()
+            if doc.exists:
+                d = doc.to_dict()
+                direct = {'id': doc.id, 'email': d.get('email'), 'role': d.get('role')}
+        except Exception as de:
+            direct = {'error': str(de)[:100]}
         return jsonify({
             'email': email,
             'found': len(users),
             'roles': [u.get('role') for u in users],
             'ids': [u.get('id') for u in users],
+            'direct_doc': direct,
         })
     except Exception as e:
         return jsonify({'error': str(e)}), 500

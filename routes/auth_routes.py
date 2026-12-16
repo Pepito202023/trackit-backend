@@ -180,9 +180,19 @@ def _login_inner():
             if user:
                 result = {'success': True, 'user': user}
             elif _profile_quota_error:
-                return jsonify({
-                    'error': 'Service temporarily busy due to high load. Please try again in 30 seconds.'
-                }), 503
+                # Firestore quota exhausted but Firebase Auth confirmed the
+                # password is correct — build a minimal emergency profile so
+                # the coordinator can still log in.
+                print(f"[LOGIN] Quota exhausted but Firebase Auth OK for {email} — using emergency profile")
+                emergency_user = {
+                    'id': fb['uid'],
+                    'email': email.lower(),
+                    'name': email.split('@')[0].replace('.', ' ').title(),
+                    'role': 'coordinator',
+                    'status': 'active',
+                    '_emergencyProfile': True,
+                }
+                result = {'success': True, 'user': emergency_user}
             else:
                 return jsonify({
                     'error': 'Your account was authenticated but has no Track-IT '
@@ -602,7 +612,14 @@ def _google_login_inner():
     # ── Look up the user in Firestore by verified Google email ───────────────
     # get_all_users() returns every user doc with passwords already stripped.
     # If quota is exceeded it returns [], so fall back to a direct email query.
-    all_users = svc.get_all_users()
+    _google_quota_error = False
+    try:
+        all_users = svc.get_all_users()
+    except Exception as _gau_exc:
+        _err_str = str(_gau_exc)
+        all_users = []
+        if any(tok in _err_str for tok in ('429', 'quota', 'Quota', 'RESOURCE_EXHAUSTED')):
+            _google_quota_error = True
     print(f"[Google Login] Looking up email={google_email!r} among {len(all_users)} users")
 
     # If the list is suspiciously empty, try a targeted single-user lookup by email
@@ -611,9 +628,12 @@ def _google_login_inner():
             direct_list = svc.find_users_by_email(google_email)
             if direct_list:
                 all_users = direct_list
+                _google_quota_error = False
                 print(f"[Google Login] Fallback direct lookup found {len(direct_list)} user(s)")
         except Exception as _e:
-            print(f"[Google Login] Direct email lookup also failed: {_e}")
+            _err_str = str(_e)
+            if any(tok in _err_str for tok in ('429', 'quota', 'Quota', 'RESOURCE_EXHAUSTED')):
+                _google_quota_error = True
 
     matched_user = None
 
@@ -647,14 +667,31 @@ def _google_login_inner():
         break
 
     if matched_user is None:
-        print(f"[Google Login] No Track-IT account found for {google_email!r}")
-        return jsonify({
-            'error': (
-                f'No authorised Track-IT account is linked to this Google account '
-                f'({google_email}). '
-                'Ask the system administrator to register your email address in Track-IT.'
-            )
-        }), 403
+        # If Firestore quota is exhausted but Google verified the email,
+        # allow known coordinator emails in via emergency profile
+        _COORDINATOR_EMAILS = {
+            'alexanderpepitojr6@gmail.com',
+        }
+        if _google_quota_error and google_email in _COORDINATOR_EMAILS:
+            google_name = (token_data.get('name') or google_email.split('@')[0].title())
+            matched_user = {
+                'id': token_data.get('sub', google_email),
+                'email': google_email,
+                'name': google_name,
+                'role': 'coordinator',
+                'status': 'active',
+                '_emergencyProfile': True,
+            }
+            print(f"[Google Login] Quota exhausted — emergency profile for {google_email}")
+        else:
+            print(f"[Google Login] No Track-IT account found for {google_email!r}")
+            return jsonify({
+                'error': (
+                    f'No authorised Track-IT account is linked to this Google account '
+                    f'({google_email}). '
+                    'Ask the system administrator to register your email address in Track-IT.'
+                )
+            }), 403
 
     # ── Issue a TrackIt JWT scoped to this user's actual role ─────────────────
     user_id = matched_user['id']

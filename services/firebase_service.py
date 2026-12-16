@@ -107,6 +107,10 @@ class FirebaseService:
         self._settings_cache = None
         self._settings_cache_ts = 0.0
         self._SETTINGS_CACHE_TTL = 300  # seconds (5 minutes)
+        # User TTL cache — 60-second TTL collapses repeated get_user() calls
+        # (attendance lists, message participant lookups, role checks, etc.)
+        self._user_cache: dict = {}           # {user_id: (data_dict, monotonic_ts)}
+        self._USER_CACHE_TTL = 60             # seconds
         self._initialize_firebase()
         # Pre-warm the settings cache so the first real request hits memory, not Firestore
         self._prewarm_settings_cache()
@@ -910,8 +914,21 @@ class FirebaseService:
             }
     
     def get_user(self, user_id: str) -> Optional[Dict]:
-        """Get user by ID"""
+        """Get user by ID.
+
+        Results are cached in-process for _USER_CACHE_TTL seconds to avoid a
+        Firestore read on every call.  Call invalidate_user_cache(user_id) after
+        any write that mutates the user document so stale data is not served.
+        """
+        import time as _time
         try:
+            now = _time.monotonic()
+            cached_entry = self._user_cache.get(user_id)
+            if cached_entry is not None:
+                cached_data, cached_ts = cached_entry
+                if now - cached_ts < self._USER_CACHE_TTL:
+                    return cached_data
+
             if self.db:
                 user_doc = self.db.collection('users').document(user_id).get()
                 if user_doc.exists:
@@ -921,18 +938,27 @@ class FirebaseService:
                     user_data = self._normalize_user_role(user_data)
                     # Log for debugging
                     print(f"[FirebaseService] get_user({user_id}): supervisorName={user_data.get('supervisorName')}, adviserName={user_data.get('adviserName')}")
+                    self._user_cache[user_id] = (user_data, now)
                     return user_data
+                # Cache negative (None) result to avoid repeated misses
+                self._user_cache[user_id] = (None, now)
                 return None
             else:
                 user = self.users_db.get(user_id)
                 if user:
                     user_data = self._normalize_user_role(dict(user))
                     print(f"[FirebaseService] get_user({user_id}) from local: supervisorName={user_data.get('supervisorName')}, adviserName={user_data.get('adviserName')}")
+                    self._user_cache[user_id] = (user_data, now)
                     return user_data
+                self._user_cache[user_id] = (None, now)
                 return None
         except Exception as e:
             print(f"Error getting user: {e}")
             return None
+
+    def invalidate_user_cache(self, user_id: str) -> None:
+        """Remove a single user from the in-process cache (call after update_user / delete_user)."""
+        self._user_cache.pop(user_id, None)
 
     _HEAVY_USER_FIELDS = {
         'password', 'faceData', 'facePhotoBase64', 'faceDescriptor',
@@ -993,6 +1019,7 @@ class FirebaseService:
                 updated = doc_ref.get().to_dict()
                 updated['id'] = user_id
                 updated.pop('password', None)
+                self.invalidate_user_cache(user_id)
                 return {'success': True, 'user': updated}
             else:
                 if user_id not in self.users_db:
@@ -1001,6 +1028,7 @@ class FirebaseService:
                 self._save_users_to_file()
                 safe = dict(self.users_db[user_id])
                 safe.pop('password', None)
+                self.invalidate_user_cache(user_id)
                 return {'success': True, 'user': safe}
         except Exception as e:
             print(f"Error updating user: {e}")
@@ -1052,6 +1080,7 @@ class FirebaseService:
                     self.users_db[user_id]['mustChangePassword'] = True
                     self._save_users_to_file()
             self.sync_firebase_password(user_data or {}, plaintext_password)
+            self.invalidate_user_cache(user_id)
             return True
         except Exception as e:
             print(f"[set_user_password] Failed for {user_id}: {e}")
@@ -1065,12 +1094,14 @@ class FirebaseService:
                 if not doc_ref.get().exists:
                     return {'success': False, 'error': 'User not found'}
                 doc_ref.delete()
+                self.invalidate_user_cache(user_id)
                 return {'success': True}
             else:
                 if user_id not in self.users_db:
                     return {'success': False, 'error': 'User not found'}
                 del self.users_db[user_id]
                 self._save_users_to_file()
+                self.invalidate_user_cache(user_id)
                 return {'success': True}
         except Exception as e:
             print(f"Error deleting user: {e}")
@@ -1090,6 +1121,7 @@ class FirebaseService:
                     return {'success': False, 'error': 'Current password is incorrect'}
                 doc_ref.update({'password': _hash_password(new_password)})
                 self.sync_firebase_password(user_data, new_password)
+                self.invalidate_user_cache(user_id)
                 return {'success': True}
             else:
                 if user_id not in self.users_db:
@@ -1100,6 +1132,7 @@ class FirebaseService:
                 self.users_db[user_id]['password'] = _hash_password(new_password)
                 self.sync_firebase_password(self.users_db[user_id], new_password)
                 self._save_users_to_file()
+                self.invalidate_user_cache(user_id)
                 return {'success': True}
         except Exception as e:
             print(f"Error changing password: {e}")
@@ -1313,27 +1346,43 @@ class FirebaseService:
                         rec, student=student, settings=settings
                     ))
 
-                # Count from both the day-level status and the per-session
-                # log statuses so a student who checked in late (even while
-                # still checked in) still counts as late, and an invalid
-                # after-session-end check-in counts as absent.
-                def _has_session_status(rec, name):
-                    logs = rec.get('timeLogs') or []
-                    return any(
-                        isinstance(e, dict)
-                        and str(e.get('status') or '').strip().lower() == name
-                        for e in logs
-                    )
+                # Derive ONE status per student so the present/late/absent
+                # counts never overlap (a student present in the morning and
+                # late in the afternoon is counted once, as late).
+                def _single_day_status(rec):
+                    status = str(rec.get('status') or '').strip().lower()
+                    if status in ('present', 'late', 'absent'):
+                        return status
+                    if status == 'incomplete':
+                        # Attended today with an open session — not absent.
+                        return 'present'
+                    logs = [
+                        e for e in (rec.get('timeLogs') or [])
+                        if isinstance(e, dict)
+                    ]
+                    session_statuses = [
+                        str(e.get('status') or '').strip().lower() for e in logs
+                    ]
+                    valid = [
+                        s for s in session_statuses if s in ('present', 'late')
+                    ]
+                    if 'late' in valid:
+                        return 'late'
+                    if valid:
+                        return 'present'
+                    return 'absent'
+
+                status_per_student = {}
+                for rec in normalized_today:
+                    uid = rec.get('userId') or rec.get('id')
+                    if uid not in status_per_student:
+                        status_per_student[uid] = _single_day_status(rec)
 
                 present_today = sum(
-                    1 for r in normalized_today
-                    if str(r.get('status') or '').strip().lower() == 'present'
-                    or _has_session_status(r, 'present')
+                    1 for s in status_per_student.values() if s == 'present'
                 )
                 late_today = sum(
-                    1 for r in normalized_today
-                    if str(r.get('status') or '').strip().lower() == 'late'
-                    or _has_session_status(r, 'late')
+                    1 for s in status_per_student.values() if s == 'late'
                 )
                 absent_today = total_employees - present_today - late_today
 
@@ -1670,15 +1719,15 @@ class FirebaseService:
             return default
 
     def _afternoon_checkin_minutes(self, student: Optional[Dict], settings: Optional[Dict]) -> int:
-        student = student or {}
-        settings = settings or {}
-        value = (
-            student.get('ojtAfternoonCheckinTime')
-            or settings.get('ojtAfternoonCheckinTime')
-            or settings.get('ojtStartTime')
-            or '13:00'
-        )
-        return self._minutes_from_hhmm(value, 13 * 60)
+        """Morning/afternoon split boundary for classifying a check-in stamp.
+
+        Uses the effective schedule resolver (per-student → supervisor → global)
+        so the boundary is the morning session's checkout time — a stamp during
+        the lunch window belongs to the afternoon session, matching the
+        check-in route's session picker.
+        """
+        schedule = self.get_student_session_schedule(student, settings)
+        return int(schedule.get('morningEnd', 12 * 60))
 
     def _session_for_checkin(self, check_in, afternoon_checkin_minutes: int) -> str:
         dt = self._attendance_datetime(check_in)
@@ -1728,10 +1777,16 @@ class FirebaseService:
         supervisor_id = str(student.get('supervisorId') or '').strip()
         sup = self._get_supervisor_schedule_cached(supervisor_id) if supervisor_id else {}
 
-        def _pick(student_key, sup_key, settings_keys, default_minutes):
+        def _pick(student_key, sup_keys, settings_keys, default_minutes):
             value = student.get(student_key)
             if value in (None, ''):
-                value = sup.get(sup_key)
+                # Supervisor tier: two-session keys first, then the legacy
+                # single-session keys (startTime/endTime) so schedules saved
+                # before the two-session fields existed still resolve.
+                for sup_key in sup_keys:
+                    if sup.get(sup_key) not in (None, ''):
+                        value = sup.get(sup_key)
+                        break
             if value in (None, ''):
                 for key in settings_keys:
                     if settings.get(key):
@@ -1753,25 +1808,36 @@ class FirebaseService:
 
         return {
             'morningStart': _pick(
-                'ojtMorningCheckinTime', 'morningCheckinTime',
+                'ojtMorningCheckinTime',
+                ('morningCheckinTime', 'startTime'),
                 ('ojtMorningCheckinTime', 'ojtStartTime'), 8 * 60),
             'morningEnd': _pick(
-                'ojtMorningCheckoutTime', 'morningCheckoutTime',
+                'ojtMorningCheckoutTime',
+                ('morningCheckoutTime',),
                 ('ojtMorningCheckoutTime',), 12 * 60),
             'afternoonStart': _pick(
-                'ojtAfternoonCheckinTime', 'afternoonCheckinTime',
+                'ojtAfternoonCheckinTime',
+                ('afternoonCheckinTime',),
                 ('ojtAfternoonCheckinTime',), 13 * 60),
             'afternoonEnd': _pick(
-                'ojtAfternoonCheckoutTime', 'afternoonCheckoutTime',
+                'ojtAfternoonCheckoutTime',
+                ('afternoonCheckoutTime', 'endTime'),
                 ('ojtAfternoonCheckoutTime', 'ojtEndTime'), 17 * 60),
             'lateThreshold': threshold,
         }
 
     @staticmethod
     def session_window(schedule: Dict, session) -> tuple:
+        schedule = schedule or {}
         if str(session or '').strip().lower() == 'morning':
-            return schedule['morningStart'], schedule['morningEnd']
-        return schedule['afternoonStart'], schedule['afternoonEnd']
+            return (
+                int(schedule.get('morningStart', 8 * 60)),
+                int(schedule.get('morningEnd', 12 * 60)),
+            )
+        return (
+            int(schedule.get('afternoonStart', 13 * 60)),
+            int(schedule.get('afternoonEnd', 17 * 60)),
+        )
 
     @classmethod
     def attendance_status_for_checkin(cls, session, checkin_minutes,
@@ -3409,6 +3475,18 @@ class FirebaseService:
                 'updatedAt': datetime.now().isoformat(),
                 'supervisorId': supervisor_id,
             }
+            # Two-session schedule fields (additive — same document, same
+            # collection). Persisting them lets the attendance rule resolver's
+            # supervisor tier work even for students whose user records have
+            # not yet received the propagated ojt* fields.
+            for two_session_key in (
+                'morningCheckinTime', 'morningCheckoutTime',
+                'afternoonCheckinTime', 'afternoonCheckoutTime',
+                'lateThresholdMinutes',
+            ):
+                value = data.get(two_session_key)
+                if value not in (None, ''):
+                    payload[two_session_key] = value
             if self.db:
                 doc_ref = self.db.collection('supervisor_schedules').document(supervisor_id)
                 try:
@@ -3454,12 +3532,36 @@ class FirebaseService:
         try:
             if self.db:
                 students = []
+                seen_ids = set()
+
+                # Primary lookup: by adviserId field
                 for doc in self.db.collection('users').where('adviserId', '==', adviser_id).stream():
                     u = doc.to_dict()
                     u['id'] = doc.id
                     u.pop('password', None)
-                    if (u.get('role') or '').lower() == 'student':
+                    if (u.get('role') or '').lower() == 'student' and doc.id not in seen_ids:
                         students.append(u)
+                        seen_ids.add(doc.id)
+
+                # Fallback: look up adviser name and search by adviserName field
+                if not students:
+                    adviser_doc = self.db.collection('users').document(adviser_id).get()
+                    if adviser_doc.exists:
+                        adviser_name = (adviser_doc.to_dict().get('name') or '').strip()
+                        if adviser_name:
+                            for doc in self.db.collection('users').where('adviserName', '==', adviser_name).stream():
+                                u = doc.to_dict()
+                                u['id'] = doc.id
+                                u.pop('password', None)
+                                if (u.get('role') or '').lower() == 'student' and doc.id not in seen_ids:
+                                    # Backfill adviserId so future lookups are faster
+                                    try:
+                                        self.db.collection('users').document(doc.id).update({'adviserId': adviser_id})
+                                    except Exception:
+                                        pass
+                                    students.append(u)
+                                    seen_ids.add(doc.id)
+
                 return students
             return [
                 dict(u) for u in self.users_db.values()

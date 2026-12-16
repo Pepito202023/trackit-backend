@@ -57,7 +57,7 @@ except ImportError:
     _RESOURCE_EXHAUSTED_EXC = None
 
 
-def _firestore_call(fn, max_attempts: int = 4, base_delay: float = 1.0):
+def _firestore_call(fn, max_attempts: int = 2, base_delay: float = 0.5):
     """Call *fn()* with exponential backoff on Firestore 429 / quota errors.
 
     Retries up to *max_attempts* times when Firestore returns
@@ -78,7 +78,7 @@ def _firestore_call(fn, max_attempts: int = 4, base_delay: float = 1.0):
             if not is_quota:
                 raise
             last_exc = exc
-            delay = min(base_delay * (2 ** attempt), 30.0)
+            delay = min(base_delay * (2 ** attempt), 8.0)  # cap at 8s (was 30s)
             print(f"[WARN] Firestore quota error (attempt {attempt + 1}/{max_attempts}), "
                   f"retrying in {delay:.1f}s: {exc_str[:120]}")
             _time.sleep(delay)
